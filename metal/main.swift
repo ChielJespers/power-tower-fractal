@@ -140,7 +140,8 @@ final class Renderer {
     /// Render all n pixels, chunked (chunk keeps progress reporting useful and
     /// dispatch sizes sane). Returns one value per pixel index T.
     func render(params: Params, dfKernel: String, fKernel: String,
-                useFloat: Bool, chunkProgress: Bool) throws -> [Int32] {
+                useFloat: Bool, chunkProgress: Bool,
+                extraBuffers: [(MTLBuffer, Int)] = []) throws -> [Int32] {
         let n = Int(params.n)
         var results = [Int32](repeating: 0, count: n)
         var p = params
@@ -161,7 +162,7 @@ final class Renderer {
                 throw PTError("GPU buffer allocation failed (frame needs \(n * 4) bytes)")
             }
             try dispatch(kernel: kernelName,
-                         buffers: [(outBuf, 0), (paramBuf, 1)],
+                         buffers: [(outBuf, 0), (paramBuf, 1)] + extraBuffers,
                          gridThreads: count, threadgroup: tg)
             let src = outBuf.contents().assumingMemoryBound(to: Int32.self)
             for i in 0..<count { results[t0 + i] = src[i] }
@@ -342,6 +343,58 @@ enum RenderMode { case palette, convergence }
 
 enum PrecisionMode { case auto, df, fast }
 
+func useFloatFor(_ precisionMode: PrecisionMode, _ spec: FrameSpec) -> Bool {
+    switch precisionMode {
+    case .auto: return floatIsAdequate(spec)
+    case .df:   return false
+    case .fast: return true
+    }
+}
+
+/// Whether perturbation mode is engaged for this frame: requested, palette
+/// mode, DF path, and a narrow domain (so |delta_0| stays near PERT_DELTA_MAX
+/// even at the frame edges). The reference-orbit validity check happens at
+/// render time; an invalid reference falls back to the plain DF kernel.
+func perturbActive(_ requested: Bool, mode: RenderMode, spec: FrameSpec,
+                   precisionMode: PrecisionMode) -> Bool {
+    guard requested, mode == .palette else { return false }
+    guard !useFloatFor(precisionMode, spec) else { return false }
+    return abs(spec.reEnd - spec.reStart) <= 0.5 && abs(spec.imEnd - spec.imStart) <= 0.5
+}
+
+/// Reference orbit + float32 delta iteration. Returns nil when the reference
+/// orbit is invalid (escaped or degenerate); the caller then falls back to
+/// the plain DF kernel.
+func renderPerturbation(renderer: Renderer, params: Params) throws -> [Int32]? {
+    let maxIter = Int(params.maxIter)
+    guard maxIter > 0 else { return nil }
+    let orbCount = 2 + 2 * (maxIter + 1)              // df pairs: L_ref + W_0..W_maxIter
+    guard let orbBuf = renderer.device.makeBuffer(
+            length: orbCount * MemoryLayout<DFPair>.stride, options: .storageModePrivate),
+          let prrefBuf = renderer.device.makeBuffer(
+            length: (maxIter + 1) * MemoryLayout<Float>.stride, options: .storageModeShared) else {
+        throw PTError("GPU buffer allocation failed (reference orbit needs \(orbCount * 8) bytes)")
+    }
+    var p = params
+    p.tOffset = 0
+    guard let paramBuf = renderer.device.makeBuffer(
+            bytes: &p, length: MemoryLayout<Params>.stride, options: .storageModeShared) else {
+        throw PTError("GPU buffer allocation failed (params)")
+    }
+    try renderer.dispatch(kernel: "refOrbit",
+                          buffers: [(orbBuf, 0), (prrefBuf, 1), (paramBuf, 2)],
+                          gridThreads: 1, threadgroup: 1)
+    let prref = prrefBuf.contents().assumingMemoryBound(to: Float.self)
+    guard prref[maxIter] == 1.0 else {
+        print("perturbation: reference orbit escaped or degenerate; using double-float")
+        return nil
+    }
+    return try renderer.render(params: params, dfKernel: "fillColorPalettePerturb",
+                               fKernel: "fillColorPaletteF", useFloat: false,
+                               chunkProgress: Int(params.n) >= (2 << 20),
+                               extraBuffers: [(orbBuf, 2), (prrefBuf, 3)])
+}
+
 /// Heuristic: plain float32 is adequate when the pixel step is comfortably
 /// larger than the float32 resolution at the domain's coordinate scale
 /// (adjacent pixel coordinates stay distinct). Empirically validated:
@@ -357,13 +410,8 @@ func floatIsAdequate(_ spec: FrameSpec) -> Bool {
 }
 
 func renderImage(renderer: Renderer, mode: RenderMode, spec: FrameSpec,
-                 precisionMode: PrecisionMode) throws -> [UInt8] {
-    let useFloat: Bool
-    switch precisionMode {
-    case .auto: useFloat = floatIsAdequate(spec)
-    case .df:   useFloat = false
-    case .fast: useFloat = true
-    }
+                 precisionMode: PrecisionMode, perturb: Bool = false) throws -> [UInt8] {
+    let useFloat = useFloatFor(precisionMode, spec)
 
     var p = Params()
     p.reStart = DFPair(spec.reStart)
@@ -380,9 +428,15 @@ func renderImage(renderer: Renderer, mode: RenderMode, spec: FrameSpec,
         ? ("fillColorPaletteDF", "fillColorPaletteF")
         : ("fillColorConvergenceDF", "fillColorConvergenceF")
 
-    let values = try renderer.render(params: p, dfKernel: dfKernel, fKernel: fKernel,
+    let values: [Int32]
+    if perturbActive(perturb, mode: mode, spec: spec, precisionMode: precisionMode),
+       let pv = try renderPerturbation(renderer: renderer, params: p) {
+        values = pv
+    } else {
+        values = try renderer.render(params: p, dfKernel: dfKernel, fKernel: fKernel,
                                      useFloat: useFloat,
                                      chunkProgress: spec.width * spec.height >= (2 << 20))
+    }
 
     let W = spec.width, H = spec.height
     var rgba = [UInt8](repeating: 0, count: W * H * 4)
@@ -414,14 +468,14 @@ func renderImage(renderer: Renderer, mode: RenderMode, spec: FrameSpec,
     return rgba
 }
 
-func kernelTag(_ spec: FrameSpec, _ precisionMode: PrecisionMode) -> String {
-    let useFloat: Bool
-    switch precisionMode {
-    case .auto: useFloat = floatIsAdequate(spec)
-    case .df:   useFloat = false
-    case .fast: useFloat = true
+func kernelTag(_ spec: FrameSpec, _ precisionMode: PrecisionMode,
+               perturb: Bool = false, mode: RenderMode = .palette) -> String {
+    if perturbActive(perturb, mode: mode, spec: spec, precisionMode: precisionMode) {
+        // Planned kernel; an invalid reference orbit falls back to DF at
+        // render time (renderPerturbation prints a note when that happens).
+        return "perturbation (float32 delta vs DF reference)"
     }
-    return useFloat ? "float32" : "double-float"
+    return useFloatFor(precisionMode, spec) ? "float32" : "double-float"
 }
 
 // Output template handling: the CUDA programs sprintf an iteration number into
@@ -467,12 +521,12 @@ func cmdSingle(o: Options) throws -> Int32 {
                          reStart: reStart, reEnd: reEnd, imStart: imStart, imEnd: imEnd)
     print("width: \(sharpness)")
     print("height: \(height)")
-    print("kernel: \(kernelTag(spec, o.precisionMode))")
+    print("kernel: \(kernelTag(spec, o.precisionMode, perturb: o.perturb))")
 
     let renderer = try Renderer(shaderPath: try resolveShaderPath(explicit: o.shaders))
     let t0 = Date()
     let rgba = try renderImage(renderer: renderer, mode: .palette, spec: spec,
-                               precisionMode: o.precisionMode)
+                               precisionMode: o.precisionMode, perturb: o.perturb)
     let dt = Date().timeIntervalSince(t0)
 
     let path = try emitFrame(o: o, template: template, frame: frame,
@@ -524,14 +578,14 @@ func cmdLinzoom(o: Options) throws -> Int32 {
 
         let t0 = Date()
         let rgba = try renderImage(renderer: renderer, mode: .palette, spec: spec,
-                                   precisionMode: o.precisionMode)
+                                   precisionMode: o.precisionMode, perturb: o.perturb)
         let dt = Date().timeIntervalSince(t0)
 
         let path = try emitFrame(o: o, template: template, frame: i,
                                  width: sharpness, height: height, rgba: rgba)
         print(String(format: "frame %d/%d  eps=%.6e  %dx%d  %.2fs  [%@]  -> %@",
                      i, frames, epsilon, sharpness, height, dt,
-                     kernelTag(spec, o.precisionMode), path))
+                     kernelTag(spec, o.precisionMode, perturb: o.perturb), path))
         fflush(stdout)
     }
     return 0
@@ -916,6 +970,7 @@ struct Options {
     var raw: String?             // write raw PTFR frames instead of PNG (GUI use)
     var precisionMode: PrecisionMode = .auto
     var shaders: String?
+    var perturb = false           // perturbation mode (DF palette path only)
 }
 
 func printUsage() {
@@ -947,6 +1002,9 @@ func printUsage() {
                            consumed by the powtowfrac-gui explorer
       --df                 Force double-float kernels (faithful, slower)
       --fast               Force plain float32 kernels (fast, ~24-bit coordinates)
+      --perturb            Perturbation mode: float32 delta iteration against a
+                           double-float reference orbit (palette mode, DF path,
+                           narrow domains only; falls back to DF otherwise)
       --shaders PATH       Path to Shaders.metal (default: search next to the binary)
       -h, --help           Show this help
 
@@ -1024,6 +1082,7 @@ func parseOptions() throws -> (String, Options) {
             guard o.precisionMode != .df else { throw PTError("--df and --fast are mutually exclusive") }
             o.precisionMode = .fast
         case "--shaders":   o.shaders = try needValue(a)
+        case "--perturb":   o.perturb = true
         default:
             if a.hasPrefix("-") { throw PTError("unknown option '\(a)' (try --help)") }
             guard command == nil else { throw PTError("unexpected argument '\(a)'") }

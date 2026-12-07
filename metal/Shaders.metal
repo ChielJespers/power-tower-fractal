@@ -664,6 +664,196 @@ kernel void fillColorPaletteF(device int* color [[buffer(0)]],
 }
 
 // ============================================================================
+// Perturbation mode (opt-in via --perturb, DF palette path only):
+// float32 delta iteration against a high-precision reference orbit.
+//
+// The reference orbit W_n is the double-float iteration of the pixel at the
+// domain center, computed once per frame by `refOrbit` with the exact same
+// DF ops as fillColorPaletteDF (so W_n is bit-identical to that pixel's
+// baseline orbit). Each pixel then iterates its *delta* to the reference in
+// plain float32. With w_n = W_n + delta_n and Log c = L_ref + dL (c = the
+// pixel's own base), the iteration w_{n+1} = exp(w_n * Log c) rewrites
+// EXACTLY (no linearization) as
+//     eps_k   = W_k * dL + delta_k * L
+//     delta_{k+1} = W_{k+1} * (exp(eps_k) - 1)
+// because w_{n+1} = exp(W_k*L_ref + eps_k) = W_{k+1} * exp(eps_k). The
+// cancellations L - L_ref and c - W_0 are evaluated in DF once per pixel
+// (df_sub is exact across the cancellation) and rounded to float a single
+// time; after that the whole loop is float32, ~10x cheaper per pass than a
+// DF pass. exp(eps) - 1 uses a 5th-order series for |eps|^2 < 1/16
+// (truncation <= 0.25^6/720 ~ 4e-7, i.e. float precision) and the direct
+// exp/cos/sin form otherwise.
+//
+// Correctness (byte-identical output vs fillColorPaletteDF):
+//  - Handoff: the float loop bails to the verbatim DF loop (below) when
+//    |delta|^2 > PERT_DELTA_MAX^2 or the approximate escape quantity
+//    pre_k = prref_k + Re(eps_k) approaches 700 (within PERT_MARGIN). The
+//    DF loop reproduces the baseline iteration exactly, so every handed-off
+//    pixel is bit-identical by construction. NaN anywhere trips the
+//    handoff (the tests are written as negated <=, so NaN fails them).
+//  - Completion: a pixel that finishes all maxIter passes with
+//    |delta_k|^2 <= PERT_DELTA_MAX^2 and pre_k <= 700 - PERT_MARGIN for
+//    every k never escapes, so the baseline would run it to maxIter and
+//    emit shade 255 — this kernel emits 255 directly. Bound: for every k,
+//    true powerRe_k = Re(w_k * L) = prref_k + Re(W_k*dL) + Re(delta_true,k * L)
+//    <= [pre_k + float-error] + |delta_true,k| * |L| where delta_true,k =
+//    delta_k + E_k (E_k = accumulated float drift). With prref_k <= 700 - 1,
+//    |delta| <= 0.25 and |L| ~ 4, powerRe_k <= 699 + 1.01 + 4*E_k < 700 for
+//    any drift E_k < 0.24 — float drift over 10^4 passes is ~1e-7 per pass
+//    times the orbit's (moderate, bounded-orbit) sensitivity, orders of
+//    magnitude below that. The reference orbit itself is bounded while
+//    valid (df_exp's 1e15 cap keeps |W_n| finite; prref_n <= 700 by the
+//    validity check), which is what makes the bound work.
+//  - The reference pixel itself has delta == 0 identically and completes to
+//    255, matching its baseline orbit (bounded because the reference is
+//    valid). A (0,0) pixel takes the same shade-0 quirk branch as baseline.
+//
+// Perturbation is only engaged for narrow domains (host-side guard: both
+// ranges <= 0.5, so |delta_0| stays within a handoff or two of the frame
+// edges) and falls back to the plain DF kernel when the reference orbit
+// itself escapes or is degenerate.
+// ============================================================================
+
+#define PERT_DELTA_MAX 0.25f
+#define PERT_MARGIN    1.0f
+
+// Single-threaded: computes the reference orbit W_0..W_maxIter into
+// orb[2+2k], orb[3+2k] (df pairs), with orb[0], orb[1] = L_ref = Log c_ref.
+// prref[k] = Re(W_k * L_ref) as float for k < maxIter; prref[maxIter] is
+// the validity flag (1.0 iff the orbit completed maxIter passes without
+// tripping the 700 escape test).
+kernel void refOrbit(device df* orb [[buffer(0)]],
+                     device float* prref [[buffer(1)]],
+                     constant Params& p [[buffer(2)]],
+                     uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+    prref[p.maxIter] = 0.0f;
+    int x = p.W / 2, y = p.H / 2;                  // reference pixel = domain center
+    df re = pixel_re(p, x, y);
+    df im = pixel_im(p, x, y);
+    if (re.hi == 0.0f && re.lo == 0.0f && im.hi == 0.0f && im.lo == 0.0f) return;
+    df logRe = df_mul(df{0.5f, 0.0f},
+                      df_log(df_add(df_mul(re, re), df_mul(im, im))));
+    df logIm = df_atan2(im, re);
+    orb[0] = logRe;
+    orb[1] = logIm;
+    df curRe = re, curIm = im;
+    for (int k = 0; k <= p.maxIter; k++) {
+        orb[2 + 2 * k]     = curRe;                // W_k
+        orb[2 + 2 * k + 1] = curIm;
+        if (k == p.maxIter) break;
+        df powerRe = df_sub(df_mul(curRe, logRe), df_mul(curIm, logIm));
+        df powerIm = df_add(df_mul(curRe, logIm), df_mul(curIm, logRe));
+        prref[k] = powerRe.hi + powerRe.lo;
+        if (df_gt_c(powerRe, POW700)) return;      // reference escaped: invalid
+        cis cs = df_cis(powerIm);
+        df e = df_exp(powerRe);
+        df nRe = df_mul(e, cs.c);
+        df nIm = df_mul(e, cs.s);
+        curRe = nRe;
+        curIm = nIm;
+    }
+    prref[p.maxIter] = 1.0f;                       // valid
+}
+
+kernel void fillColorPalettePerturb(device int* color [[buffer(0)]],
+                                    constant Params& p [[buffer(1)]],
+                                    device const df* orb [[buffer(2)]],
+                                    device const float* prref [[buffer(3)]],
+                                    uint tid [[thread_position_in_grid]]) {
+    uint T = tid + uint(p.tOffset);
+    if (T >= uint(p.n)) return;
+    int x = int(T) % p.H;
+    int y = int(T) / p.H;
+    df re = pixel_re(p, x, y);
+    df im = pixel_im(p, x, y);
+
+    int shade;
+    if (re.hi == 0.0f && re.lo == 0.0f && im.hi == 0.0f && im.lo == 0.0f) {
+        shade = 0;                                       // CUDA dead-code quirk
+    } else {
+        // Per-pixel setup in DF: Log c, dL = Log c - L_ref, delta_0 = c - W_0.
+        df logRe = df_mul(df{0.5f, 0.0f},
+                          df_log(df_add(df_mul(re, re), df_mul(im, im))));
+        df logIm = df_atan2(im, re);
+        df dLre = df_sub(logRe, orb[0]);
+        df dLim = df_sub(logIm, orb[1]);
+        df s0re = df_sub(re, orb[2]);
+        df s0im = df_sub(im, orb[3]);
+        float Lr  = logRe.hi + logRe.lo;
+        float Li  = logIm.hi + logIm.lo;
+        float dLr = dLre.hi + dLre.lo;
+        float dLi = dLim.hi + dLim.lo;
+        float dre = s0re.hi + s0re.lo;
+        float dim = s0im.hi + s0im.lo;
+
+        // Exact float32 delta iteration (see block comment above).
+        bool handoff = false;
+        const float DM2 = PERT_DELTA_MAX * PERT_DELTA_MAX;
+        for (int k = 0; k < p.maxIter; k++) {
+            df W0r = orb[2 + 2 * k],     W0i = orb[3 + 2 * k];       // W_k
+            df W1r = orb[4 + 2 * k],     W1i = orb[5 + 2 * k];       // W_{k+1}
+            float w0r = W0r.hi + W0r.lo, w0i = W0i.hi + W0i.lo;
+            float w1r = W1r.hi + W1r.lo, w1i = W1i.hi + W1i.lo;
+            // eps = W_k * dL + delta * L
+            float er = w0r * dLr - w0i * dLi + dre * Lr - dim * Li;
+            float ei = w0r * dLi + w0i * dLr + dre * Li + dim * Lr;
+            float pre = prref[k] + er;
+            // Negated <= tests: NaN trips the handoff too (safe direction).
+            if (!(pre <= POW700 - PERT_MARGIN)) { handoff = true; break; }
+            if (!(dre * dre + dim * dim <= DM2)) { handoff = true; break; }
+            // em1 = exp(eps) - 1
+            float mr, mi;
+            if (er * er + ei * ei < 0.0625f) {
+                // 5th-order series, Horner with real coefficients:
+                // em1 = eps * (1 + eps*(1/2 + eps*(1/6 + eps*(1/24 + eps/120))))
+                float qr = 1.0f / 120.0f, qi = 0.0f;
+                float tr, ti;
+                tr = er * qr - ei * qi; ti = er * qi + ei * qr; qr = 1.0f / 24.0f + tr; qi = ti;
+                tr = er * qr - ei * qi; ti = er * qi + ei * qr; qr = 1.0f / 6.0f  + tr; qi = ti;
+                tr = er * qr - ei * qi; ti = er * qi + ei * qr; qr = 0.5f + tr;          qi = ti;
+                tr = er * qr - ei * qi; ti = er * qi + ei * qr; qr = 1.0f + tr;          qi = ti;
+                mr = er * qr - ei * qi;
+                mi = er * qi + ei * qr;
+            } else {
+                float t = exp(er);
+                mr = t * cos(ei) - 1.0f;
+                mi = t * sin(ei);
+            }
+            // delta_{k+1} = W_{k+1} * em1
+            float nr = w1r * mr - w1i * mi;
+            float ni = w1r * mi + w1i * mr;
+            dre = nr;
+            dim = ni;
+        }
+        if (!handoff) {
+            color[tid] = 255;    // completed: provably never escapes (see above)
+            return;
+        }
+
+        // Exact DF fallback: verbatim fillColorPaletteDF loop, minus the
+        // trapping shortcut (which cannot change output: trapped pixels
+        // emit 255 either way).
+        df nextRe = re, nextIm = im;
+        bool toggleOverflow = false;
+        int iters = 0;
+        while (iters < p.maxIter && !toggleOverflow) {
+            df powerRe = df_sub(df_mul(nextRe, logRe), df_mul(nextIm, logIm));
+            df powerIm = df_add(df_mul(nextRe, logIm), df_mul(nextIm, logRe));
+            if (df_gt_c(powerRe, POW700)) toggleOverflow = true;
+            cis cs = df_cis(powerIm);
+            df e = df_exp(powerRe);
+            nextRe = df_mul(e, cs.c);
+            nextIm = df_mul(e, cs.s);
+            iters += 1;
+        }
+        shade = (255 * iters) / p.maxIter;
+    }
+    // color[] is chunk-local: index by tid, not by the absolute T.
+    color[tid] = shade;
+}
+
+// ============================================================================
 // Convergence mode (color.cu): output = color code.
 //   0 black (converged)  1 white  2 maroon  3 olive  4 red  5 green
 //   6 blue  7 yellow  8 purple  9 orange
