@@ -1,0 +1,1040 @@
+// ============================================================================
+// powertower-metal
+//
+// Apple Metal port of the CUDA power-tower fractal renderer (main.cu,
+// linzoom.cu, color.cu). MSL has no 64-bit floating-point type, so deep-zoom
+// precision is emulated on the GPU with a double-float (hi/lo float pair,
+// ~48-bit mantissa) — see Shaders.metal. When the domain is coarse enough
+// that plain float32 pixel coordinates are unambiguous, the host automatically
+// selects plain-float kernels instead (override with --df / --fast).
+//
+// Commands mirror the three original programs:
+//   single    one frame, main.cu defaults          -> output/ZoomSpiral5.png
+//   linzoom   zoom-video frames, linzoom.cu defs   -> video6/ZoomSpiral%05d.png
+//   color     convergence coloring, color.cu defs  -> ZoomIslesharp.png
+//   selftest  verify GPU double-float math vs CPU doubles
+//
+// Shaders.metal is compiled at runtime (no offline Metal toolchain needed).
+// ============================================================================
+
+import Foundation
+import Metal
+import CoreGraphics
+import ImageIO
+
+// ----------------------------------------------------------------------------
+// Errors
+// ----------------------------------------------------------------------------
+
+struct PTError: Error, CustomStringConvertible {
+    let description: String
+    init(_ d: String) { description = d }
+}
+
+// ----------------------------------------------------------------------------
+// Double-float pair — mirrors `struct df` in Shaders.metal.
+// ----------------------------------------------------------------------------
+
+struct DFPair {
+    var hi: Float
+    var lo: Float
+
+    init(hi: Float, lo: Float) { self.hi = hi; self.lo = lo }
+
+    /// Split a host double into a (hi, lo) float pair (hi + lo ~= value).
+    init(_ value: Double) {
+        let h = Float(value)
+        self.hi = h
+        self.lo = Float(value - Double(h))
+    }
+}
+
+// Mirrors `struct Params` in Shaders.metal — field order and types must match
+// exactly (verified at runtime by `selftest` via the paramcheck kernel).
+struct Params {
+    var reStart = DFPair(hi: 0, lo: 0)
+    var reEnd = DFPair(hi: 0, lo: 0)
+    var imStart = DFPair(hi: 0, lo: 0)
+    var imEnd = DFPair(hi: 0, lo: 0)
+    var convRadius = DFPair(hi: 0, lo: 0)
+    var n: Int32 = 0
+    var H: Int32 = 0
+    var W: Int32 = 0
+    var maxIter: Int32 = 0
+    var tOffset: Int32 = 0
+}
+
+// ----------------------------------------------------------------------------
+// Metal renderer
+// ----------------------------------------------------------------------------
+
+final class Renderer {
+    let device: MTLDevice
+    let queue: MTLCommandQueue
+    let library: MTLLibrary
+    private var pipelineCache: [String: MTLComputePipelineState] = [:]
+
+    let threadgroupDF = 64    // DF kernels are register-heavy
+    let threadgroupF = 256
+
+    init(shaderPath: String) throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw PTError("no Metal device found on this system")
+        }
+        self.device = device
+        guard let queue = device.makeCommandQueue() else {
+            throw PTError("could not create a Metal command queue")
+        }
+        self.queue = queue
+
+        let source: String
+        do {
+            source = try String(contentsOfFile: shaderPath, encoding: .utf8)
+        } catch {
+            throw PTError("could not read shader source at '\(shaderPath)': \(error)")
+        }
+        do {
+            // mathMode .safe (strict IEEE semantics) is REQUIRED: the default
+            // "fast" mode lets the compiler reassociate float arithmetic and
+            // algebraically annihilates the TwoSum/TwoProduct error terms,
+            // silently degrading every DF operation to plain float32.
+            let opts = MTLCompileOptions()
+            opts.mathMode = .safe
+            self.library = try device.makeLibrary(source: source, options: opts)
+        } catch {
+            throw PTError("shader compilation failed for '\(shaderPath)':\n\(error)")
+        }
+    }
+
+    func pipeline(_ name: String) throws -> MTLComputePipelineState {
+        if let cached = pipelineCache[name] { return cached }
+        guard let function = library.makeFunction(name: name) else {
+            throw PTError("kernel '\(name)' not found in the shader library")
+        }
+        let state = try device.makeComputePipelineState(function: function)
+        pipelineCache[name] = state
+        return state
+    }
+
+    /// Run one compute kernel and wait for completion.
+    func dispatch(kernel: String, buffers: [(MTLBuffer, Int)],
+                  gridThreads: Int, threadgroup: Int) throws {
+        guard gridThreads > 0 else { return }
+        let pipe = try pipeline(kernel)
+        guard let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            throw PTError("could not create a command encoder")
+        }
+        enc.setComputePipelineState(pipe)
+        for (buf, idx) in buffers { enc.setBuffer(buf, offset: 0, index: idx) }
+        let tg = min(threadgroup, pipe.maxTotalThreadsPerThreadgroup)
+        enc.dispatchThreads(MTLSize(width: gridThreads, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+        enc.endEncoding()
+        let sem = DispatchSemaphore(value: 0)
+        cmd.addCompletedHandler { _ in sem.signal() }
+        cmd.commit()
+        sem.wait()
+    }
+
+    /// Render all n pixels, chunked (chunk keeps progress reporting useful and
+    /// dispatch sizes sane). Returns one value per pixel index T.
+    func render(params: Params, dfKernel: String, fKernel: String,
+                useFloat: Bool, chunkProgress: Bool) throws -> [Int32] {
+        let n = Int(params.n)
+        var results = [Int32](repeating: 0, count: n)
+        var p = params
+        let kernelName = useFloat ? fKernel : dfKernel
+        let tg = useFloat ? threadgroupF : threadgroupDF
+        let chunkSize = 1 << 20
+
+        var t0 = 0
+        while t0 < n {
+            let count = min(chunkSize, n - t0)
+            p.tOffset = Int32(t0)
+            let paramBuf = device.makeBuffer(bytes: &p,
+                                             length: MemoryLayout<Params>.stride,
+                                             options: .storageModeShared)
+            let outBuf = device.makeBuffer(length: count * MemoryLayout<Int32>.stride,
+                                           options: .storageModeShared)
+            guard let paramBuf = paramBuf, let outBuf = outBuf else {
+                throw PTError("GPU buffer allocation failed (frame needs \(n * 4) bytes)")
+            }
+            try dispatch(kernel: kernelName,
+                         buffers: [(outBuf, 0), (paramBuf, 1)],
+                         gridThreads: count, threadgroup: tg)
+            let src = outBuf.contents().assumingMemoryBound(to: Int32.self)
+            for i in 0..<count { results[t0 + i] = src[i] }
+            t0 += count
+            if chunkProgress && n > 2 * chunkSize {
+                let pct = 100 * t0 / n
+                print("  ... \(pct)%")
+                fflush(stdout)
+            }
+        }
+        return results
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Shader source location
+// ----------------------------------------------------------------------------
+
+func exeDir() -> String? {
+    var buf = [Int8](repeating: 0, count: 4096)
+    var len: UInt32 = 4096
+    if _NSGetExecutablePath(&buf, &len) == 0 {
+        let p = String(cString: buf)
+        return (p as NSString).deletingLastPathComponent
+    }
+    return (CommandLine.arguments[0] as NSString).deletingLastPathComponent
+}
+
+func resolveShaderPath(explicit: String?) throws -> String {
+    var candidates: [String] = []
+    if let e = explicit { candidates.append(e) }
+    candidates.append("Shaders.metal")
+    if let dir = exeDir() {
+        candidates.append((dir as NSString).appendingPathComponent("Shaders.metal"))
+        candidates.append((dir as NSString).appendingPathComponent("../Shaders.metal"))
+        candidates.append((dir as NSString).appendingPathComponent("../../Shaders.metal"))
+    }
+    for c in candidates {
+        if FileManager.default.fileExists(atPath: c) { return c }
+    }
+    throw PTError("Shaders.metal not found. Searched:\n  " +
+                  candidates.joined(separator: "\n  ") +
+                  "\nUse --shaders PATH to point at it explicitly.")
+}
+
+// ----------------------------------------------------------------------------
+// Palette (exact port of HsvToRgb + palette construction from main.cu)
+// ----------------------------------------------------------------------------
+
+func hsvToRgb(_ h: Int, _ s: Int, _ v: Int) -> (Int, Int, Int) {
+    if s == 0 { return (v, v, v) }
+    let region = h / 43
+    let remainder = (h - region * 43) * 6
+    let p = (v * (255 - s)) >> 8
+    let q = (v * (255 - ((s * remainder) >> 8))) >> 8
+    let t = (v * (255 - ((s * (255 - remainder)) >> 8))) >> 8
+    switch region {
+    case 0: return (v, t, p)
+    case 1: return (q, v, p)
+    case 2: return (p, v, t)
+    case 3: return (p, q, v)
+    case 4: return (t, p, v)
+    default: return (v, p, q)
+    }
+}
+
+func buildPalette() -> [(Int, Int, Int)] {
+    var palette = [(Int, Int, Int)](repeating: (0, 0, 0), count: 256)
+    for i in 0..<255 {
+        // col_hsv.v = (i == 255 ? 0 : 255) — always 255 inside the loop, kept
+        // for faithfulness to the original.
+        let v = (i == 255 ? 0 : 255)
+        palette[i] = hsvToRgb(i, 255, v)
+    }
+    palette[255] = (0, 0, 0)   // black
+    return palette
+}
+
+// color.cu named colors, indexed by the kernel's output code:
+// 0 black, 1 white, 2 maroon, 3 olive, 4 red, 5 green,
+// 6 blue, 7 yellow, 8 purple, 9 orange.
+let convergenceRGB: [(Int, Int, Int)] = [
+    (0, 0, 0),        // 0 black
+    (255, 255, 255),  // 1 white
+    (128, 0, 0),      // 2 maroon
+    (128, 128, 0),    // 3 olive
+    (255, 0, 0),      // 4 red
+    (0, 255, 0),      // 5 green
+    (0, 0, 255),      // 6 blue
+    (255, 255, 0),    // 7 yellow
+    (127, 0, 255),    // 8 purple
+    (255, 128, 0),    // 9 orange
+]
+
+// ----------------------------------------------------------------------------
+// PNG output (replaces libgd; CGImage row 0 is the top row, matching
+// gdImageSetPixel's y-from-top convention used by the CUDA hosts)
+// ----------------------------------------------------------------------------
+
+func writePNG(path: String, width: Int, height: Int, rgba: [UInt8]) throws {
+    let url = URL(fileURLWithPath: path)
+    guard let dest = CGImageDestinationCreateWithURL(url as CFURL,
+                                                     "public.png" as CFString, 1, nil) else {
+        throw PTError("could not create an image destination for '\(path)'")
+    }
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    guard let provider = CGDataProvider(data: Data(rgba) as CFData),
+          let image = CGImage(width: width, height: height,
+                              bitsPerComponent: 8, bitsPerPixel: 32,
+                              bytesPerRow: width * 4, space: cs,
+                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                              provider: provider, decode: nil,
+                              shouldInterpolate: false, intent: .defaultIntent) else {
+        throw PTError("could not build a CGImage for '\(path)'")
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        throw PTError("PNG finalization failed for '\(path)'")
+    }
+}
+
+// Raw frame output for GUI consumption (the powtowfrac-gui explorer renders
+// frames straight into a GPU texture, no PNG encode/decode round trip).
+// Format: "PTFR" magic, then three little-endian uint32s — width, height,
+// format (0 = RGBA8888, row 0 = top) — then width*height*4 RGBA bytes.
+func writeRaw(path: String, width: Int, height: Int, rgba: [UInt8]) throws {
+    ensureParentDirectory(ofPath: path)
+    guard FileManager.default.createFile(atPath: path, contents: nil) else {
+        throw PTError("could not create '\(path)'")
+    }
+    let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+    defer { try? fh.close() }
+    var header = [UInt8]("PTFR".utf8)
+    func push(_ v: UInt32) {
+        withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) }
+    }
+    push(UInt32(width)); push(UInt32(height)); push(0)   // format 0 = RGBA8888
+    try fh.write(contentsOf: Data(header))
+    try fh.write(contentsOf: Data(rgba))
+}
+
+// Write the frame as PNG or raw, depending on --raw. Returns the path used.
+func emitFrame(o: Options, template: String, frame: Int, width: Int, height: Int,
+               rgba: [UInt8]) throws -> String {
+    if let raw = o.raw {
+        let path = framePath(template: raw, frame: frame)
+        try writeRaw(path: path, width: width, height: height, rgba: rgba)
+        return path
+    }
+    let path = framePath(template: template, frame: frame)
+    try writePNG(path: path, width: width, height: height, rgba: rgba)
+    return path
+}
+
+func ensureParentDirectory(ofPath path: String) {
+    let dir = (path as NSString).deletingLastPathComponent
+    if !dir.isEmpty && dir != "." {
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Frame specification + rendering
+// ----------------------------------------------------------------------------
+
+struct FrameSpec {
+    var width: Int
+    var height: Int
+    var maxIter: Int
+    var reStart: Double
+    var reEnd: Double
+    var imStart: Double
+    var imEnd: Double
+    var convRadius: Double = 1e-3
+}
+
+enum RenderMode { case palette, convergence }
+
+enum PrecisionMode { case auto, df, fast }
+
+/// Heuristic: plain float32 is adequate when the pixel step is comfortably
+/// larger than the float32 resolution at the domain's coordinate scale
+/// (adjacent pixel coordinates stay distinct). Empirically validated:
+/// adequate for color.cu / README spiral defaults, inadequate for the
+/// deep-zoom defaults of main.cu / linzoom.cu.
+func floatIsAdequate(_ spec: FrameSpec) -> Bool {
+    let stepRe = abs((spec.reEnd - spec.reStart) / Double(spec.width))
+    let stepIm = abs((spec.imEnd - spec.imStart) / Double(spec.height))
+    let scale = max(max(abs(spec.reStart), abs(spec.reEnd)),
+                    max(abs(spec.imStart), abs(spec.imEnd)))
+    let effective = max(scale, 0x1p-20)
+    return min(stepRe, stepIm) >= effective * 0x1p-21
+}
+
+func renderImage(renderer: Renderer, mode: RenderMode, spec: FrameSpec,
+                 precisionMode: PrecisionMode) throws -> [UInt8] {
+    let useFloat: Bool
+    switch precisionMode {
+    case .auto: useFloat = floatIsAdequate(spec)
+    case .df:   useFloat = false
+    case .fast: useFloat = true
+    }
+
+    var p = Params()
+    p.reStart = DFPair(spec.reStart)
+    p.reEnd = DFPair(spec.reEnd)
+    p.imStart = DFPair(spec.imStart)
+    p.imEnd = DFPair(spec.imEnd)
+    p.convRadius = DFPair(spec.convRadius)
+    p.n = Int32(spec.width * spec.height)
+    p.H = Int32(spec.height)
+    p.W = Int32(spec.width)
+    p.maxIter = Int32(spec.maxIter)
+
+    let (dfKernel, fKernel) = mode == .palette
+        ? ("fillColorPaletteDF", "fillColorPaletteF")
+        : ("fillColorConvergenceDF", "fillColorConvergenceF")
+
+    let values = try renderer.render(params: p, dfKernel: dfKernel, fKernel: fKernel,
+                                     useFloat: useFloat,
+                                     chunkProgress: spec.width * spec.height >= (2 << 20))
+
+    let W = spec.width, H = spec.height
+    var rgba = [UInt8](repeating: 0, count: W * H * 4)
+    let palette = buildPalette()
+
+    for T in 0..<values.count {
+        // Faithful to the CUDA hosts: x = T % H, y = T / H (the x = T % H
+        // indexing is a latent quirk of the originals; it only matters for
+        // non-square domains, and out-of-range pixels are clipped exactly as
+        // gdImageSetPixel would).
+        let x = T % H
+        let y = T / H
+        if x >= W || y >= H { continue }
+        var rgb: (Int, Int, Int)
+        switch mode {
+        case .palette:
+            let shade = Int(values[T])
+            rgb = shade < 255 ? palette[shade] : (0, 0, 0)
+        case .convergence:
+            let code = Int(values[T])
+            rgb = (code >= 0 && code < convergenceRGB.count) ? convergenceRGB[code] : (0, 0, 0)
+        }
+        let idx = (y * W + x) * 4
+        rgba[idx] = UInt8(rgb.0)
+        rgba[idx + 1] = UInt8(rgb.1)
+        rgba[idx + 2] = UInt8(rgb.2)
+        rgba[idx + 3] = 255
+    }
+    return rgba
+}
+
+func kernelTag(_ spec: FrameSpec, _ precisionMode: PrecisionMode) -> String {
+    let useFloat: Bool
+    switch precisionMode {
+    case .auto: useFloat = floatIsAdequate(spec)
+    case .df:   useFloat = false
+    case .fast: useFloat = true
+    }
+    return useFloat ? "float32" : "double-float"
+}
+
+// Output template handling: the CUDA programs sprintf an iteration number into
+// a %d-style template. If the template contains no format spec, use as-is.
+func framePath(template: String, frame: Int) -> String {
+    if template.contains("%") {
+        return String(format: template, frame)
+    }
+    return template
+}
+
+// pngHeight, faithful to the C hosts: int truncation of
+// pngWidth * (imEnd - imStart) / (reEnd - reStart).
+func frameHeight(width: Int, reStart: Double, reEnd: Double,
+                 imStart: Double, imEnd: Double) -> Int {
+    return Int(Double(width) * (imEnd - imStart) / (reEnd - reStart))
+}
+
+// ----------------------------------------------------------------------------
+// Commands
+// ----------------------------------------------------------------------------
+
+func cmdSingle(o: Options) throws -> Int32 {
+    let sharpness = o.sharpness ?? 4000
+    let maxIter = o.maxIter ?? 10000
+    let cRe = o.centerRe ?? -0.0805335270615
+    let cIm = o.centerIm ?? 0.000000426876074501
+    let eps = o.epsilon ?? 0.00000125107482035
+    let frame = o.frame ?? 5
+    let template = o.out ?? "output/ZoomSpiral%d.png"
+
+    let reStart = cRe - eps, reEnd = cRe + eps
+    let imStart = cIm - eps, imEnd = cIm + eps
+    guard sharpness > 0, maxIter > 0 else { throw PTError("sharpness and max-iter must be positive") }
+    let height = frameHeight(width: sharpness, reStart: reStart, reEnd: reEnd,
+                             imStart: imStart, imEnd: imEnd)
+    guard height > 0 else { throw PTError("degenerate domain: image height computed as 0") }
+    guard Int64(sharpness) * Int64(height) <= Int64(Int32.max) else {
+        throw PTError("image too large (exceeds 2^31-1 pixels)")
+    }
+
+    let spec = FrameSpec(width: sharpness, height: height, maxIter: maxIter,
+                         reStart: reStart, reEnd: reEnd, imStart: imStart, imEnd: imEnd)
+    print("width: \(sharpness)")
+    print("height: \(height)")
+    print("kernel: \(kernelTag(spec, o.precisionMode))")
+
+    let renderer = try Renderer(shaderPath: try resolveShaderPath(explicit: o.shaders))
+    let t0 = Date()
+    let rgba = try renderImage(renderer: renderer, mode: .palette, spec: spec,
+                               precisionMode: o.precisionMode)
+    let dt = Date().timeIntervalSince(t0)
+
+    let path = try emitFrame(o: o, template: template, frame: frame,
+                             width: sharpness, height: height, rgba: rgba)
+    print("Creating output file '\(path)' (\(String(format: "%.2f", dt))s)")
+    return 0
+}
+
+func cmdLinzoom(o: Options) throws -> Int32 {
+    let sharpness = o.sharpness ?? 1000
+    let maxIter = o.maxIter ?? 150
+    let cRe = o.centerRe ?? -1
+    let cIm = o.centerIm ?? 0
+    let eps1 = o.epsilon1 ?? 3
+    let epsN = o.epsilonN ?? 0.000000001
+    let frames = o.frames ?? 1000
+    let template = o.out ?? "video6/ZoomSpiral%05d.png"
+
+    guard sharpness > 0, maxIter > 0, frames > 0 else {
+        throw PTError("sharpness, max-iter and frames must be positive")
+    }
+    let dN = Double(frames)
+    let renderer = try Renderer(shaderPath: try resolveShaderPath(explicit: o.shaders))
+
+    let range: [Int]
+    if let only = o.frame {
+        guard only >= 1, only <= frames else {
+            throw PTError("--frame \(only) out of range (1...\(frames))")
+        }
+        range = [only]
+    } else {
+        range = Array(1...frames)
+    }
+
+    ensureParentDirectory(ofPath: framePath(template: template, frame: range[0]))
+
+    for i in range {
+        // linzoom.cu: epsilon = pow((iteration - N) / (1 - N), 8) * (eps1 - epsN) + epsN
+        let epsilon = pow((Double(i) - dN) / (1 - dN), 8) * (eps1 - epsN) + epsN
+        let reStart = cRe - epsilon, reEnd = cRe + epsilon
+        let imStart = cIm - epsilon, imEnd = cIm + epsilon
+        let height = frameHeight(width: sharpness, reStart: reStart, reEnd: reEnd,
+                                 imStart: imStart, imEnd: imEnd)
+        guard height > 0 else {
+            throw PTError("degenerate domain at frame \(i): image height computed as 0")
+        }
+        let spec = FrameSpec(width: sharpness, height: height, maxIter: maxIter,
+                             reStart: reStart, reEnd: reEnd, imStart: imStart, imEnd: imEnd)
+
+        let t0 = Date()
+        let rgba = try renderImage(renderer: renderer, mode: .palette, spec: spec,
+                                   precisionMode: o.precisionMode)
+        let dt = Date().timeIntervalSince(t0)
+
+        let path = try emitFrame(o: o, template: template, frame: i,
+                                 width: sharpness, height: height, rgba: rgba)
+        print(String(format: "frame %d/%d  eps=%.6e  %dx%d  %.2fs  [%@]  -> %@",
+                     i, frames, epsilon, sharpness, height, dt,
+                     kernelTag(spec, o.precisionMode), path))
+        fflush(stdout)
+    }
+    return 0
+}
+
+func cmdColor(o: Options) throws -> Int32 {
+    let sharpness = o.sharpness ?? 2000
+    let maxIter = o.maxIter ?? 20000
+    let precision = o.precision ?? 3
+    let domain = o.domain ?? [-0.193, -0.183, 0.23, 0.24]
+    let template = o.out ?? "ZoomIslesharp.png"
+
+    guard sharpness > 0, maxIter > 0 else { throw PTError("sharpness and max-iter must be positive") }
+    guard domain.count == 4 else { throw PTError("--domain expects 4 values: reStart reEnd imStart imEnd") }
+    let (reStart, reEnd, imStart, imEnd) = (domain[0], domain[1], domain[2], domain[3])
+    let height = frameHeight(width: sharpness, reStart: reStart, reEnd: reEnd,
+                             imStart: imStart, imEnd: imEnd)
+    guard height > 0 else { throw PTError("degenerate domain: image height computed as 0") }
+    guard Int64(sharpness) * Int64(height) <= Int64(Int32.max) else {
+        throw PTError("image too large (exceeds 2^31-1 pixels)")
+    }
+
+    let spec = FrameSpec(width: sharpness, height: height, maxIter: maxIter,
+                         reStart: reStart, reEnd: reEnd, imStart: imStart, imEnd: imEnd,
+                         convRadius: pow(10.0, -Double(precision)))
+    print("width: \(sharpness)")
+    print("height: \(height)")
+    print("kernel: \(kernelTag(spec, o.precisionMode))")
+
+    let renderer = try Renderer(shaderPath: try resolveShaderPath(explicit: o.shaders))
+    let t0 = Date()
+    let rgba = try renderImage(renderer: renderer, mode: .convergence, spec: spec,
+                               precisionMode: o.precisionMode)
+    let dt = Date().timeIntervalSince(t0)
+
+    let path = try emitFrame(o: o, template: template, frame: 0,
+                             width: sharpness, height: height, rgba: rgba)
+    print("Creating output file '\(path)' (\(String(format: "%.2f", dt))s)")
+    return 0
+}
+
+// ----------------------------------------------------------------------------
+// Self-test: GPU double-float math vs CPU doubles, plus Params layout check.
+// ----------------------------------------------------------------------------
+
+func runSelftest(o: Options) throws -> Int32 {
+    let renderer = try Renderer(shaderPath: try resolveShaderPath(explicit: o.shaders))
+    var issues: [String] = []
+
+    // ---- 1. Params struct layout (Swift <-> MSL) ----
+    do {
+        var p = Params()
+        p.reStart = DFPair(hi: 1.5, lo: -2.25)
+        p.reEnd = DFPair(hi: 2.5, lo: -1.5)
+        p.imStart = DFPair(hi: -0.75, lo: 0.125)
+        p.imEnd = DFPair(hi: -3.125, lo: 0.375)
+        p.convRadius = DFPair(hi: 0.001, lo: 0.0)
+        p.n = 12345; p.H = 678; p.W = 91011; p.maxIter = 20000; p.tOffset = 7
+
+        let expected: [UInt32] = [
+            p.reStart.hi.bitPattern, p.reStart.lo.bitPattern,
+            p.imEnd.hi.bitPattern, p.imEnd.lo.bitPattern,
+            p.convRadius.lo.bitPattern,
+            UInt32(bitPattern: p.n), UInt32(bitPattern: p.H),
+            UInt32(bitPattern: p.W), UInt32(bitPattern: p.maxIter),
+            UInt32(bitPattern: p.tOffset),
+        ]
+        guard let pbuf = renderer.device.makeBuffer(bytes: &p,
+                                                    length: MemoryLayout<Params>.stride,
+                                                    options: .storageModeShared),
+              let obuf = renderer.device.makeBuffer(length: 10 * 4,
+                                                    options: .storageModeShared) else {
+            throw PTError("buffer allocation failed in selftest")
+        }
+        try renderer.dispatch(kernel: "paramcheck", buffers: [(obuf, 0), (pbuf, 1)],
+                              gridThreads: 1, threadgroup: 1)
+        let got = obuf.contents().assumingMemoryBound(to: UInt32.self)
+        let fieldNames = ["reStart.hi", "reStart.lo", "imEnd.hi", "imEnd.lo",
+                          "convRadius.lo", "n", "H", "W", "maxIter", "tOffset"]
+        for i in 0..<10 where got[i] != expected[i] {
+            issues.append("Params layout mismatch at \(fieldNames[i]): " +
+                          "got 0x\(String(got[i], radix: 16)), expected 0x\(String(expected[i], radix: 16))")
+        }
+        print("paramcheck: \(issues.isEmpty ? "OK" : "\(issues.count) mismatch(es)")")
+    }
+
+    // ---- 2. DF math functions ----
+    // Well-conditioned numeric inputs, compared against CPU doubles.
+    let numX: [Double] = [
+        1e-8, 1e-6, 1e-4, 1e-3, 0.1, 0.25, 0.5, 0.7071067811865476,
+        0.999999, 1.0, 1.000001, 1.5, 2.0, 3.0, Double.pi, 10.0,
+        100.0, 1e3, 1e6, -0.5, -2.0, -100.0, -1e6,
+        123.456, -0.000123, 0.301029995663981, 1e-12, 42.0, -3.141592653589793,
+        1e-30, 1e30, 0.6931471805599453, 2.718281828459045, 40.0, -4.0, 1e15,
+    ]
+    // Second operands: shifted pairs (never exactly aligned with x).
+    var ysNum = [Double]()
+    for i in 0..<numX.count { ysNum.append(numX[(i + 3) % numX.count]) }
+
+    // Special (x, y) pairs with exact expected semantics (C99 / documented caps).
+    let specialX: [Double] = [0.0, -1.0, -1.0, 0.0, 0.0]
+    let specialY: [Double] = [0.0, 0.0, -0.0, 1.0, -1.0]
+
+    let xs = numX + specialX
+    let ys = ysNum + specialY
+    let count = xs.count
+
+    let xsBufData = xs.map { DFPair($0) }
+    let ysBufData = ys.map { DFPair($0) }
+    guard let xbuf = renderer.device.makeBuffer(bytes: xsBufData,
+                                                length: xsBufData.count * MemoryLayout<DFPair>.stride,
+                                                options: .storageModeShared),
+          let ybuf = renderer.device.makeBuffer(bytes: ysBufData,
+                                                length: ysBufData.count * MemoryLayout<DFPair>.stride,
+                                                options: .storageModeShared),
+          let cbuf = renderer.device.makeBuffer(bytes: [UInt32(count)],
+                                                length: 4, options: .storageModeShared),
+          let outBuf = renderer.device.makeBuffer(length: 9 * count * 2 * 4,
+                                                  options: .storageModeShared) else {
+        throw PTError("buffer allocation failed in selftest")
+    }
+    let fnCount = 9
+    try renderer.dispatch(kernel: "selftest",
+                          buffers: [(outBuf, 0), (xbuf, 1), (ybuf, 2), (cbuf, 3)],
+                          gridThreads: fnCount * count, threadgroup: 64)
+    let res = outBuf.contents().assumingMemoryBound(to: Float.self)
+
+    func gpu(_ fn: Int, _ i: Int) -> Double {
+        let base = (fn * count + i) * 2
+        return Double(res[base]) + Double(res[base + 1])
+    }
+    func isNan(_ v: Double) -> Bool { v != v }
+    func bits(_ v: Double) -> UInt64 { v.bitPattern }
+
+    let fnNames = ["log", "exp", "cos", "sin", "atan2", "sqrt", "div", "mul", "add"]
+
+    // The GPU flushes subnormals to zero. DF ops whose Dekker-split or
+    // Newton intermediates go subnormal (operands outside [1e-20, 1e20])
+    // degrade gracefully to ~30 bits instead of 48. The renderer never
+    // operates in that regime (iteration components stay well inside), so
+    // only these synthetic vectors get the coarse tolerance.
+    func extreme(_ v: Double) -> Bool { abs(v) > 1e20 || (v != 0 && abs(v) < 1e-20) }
+
+    var maxErr = [Double](repeating: 0, count: fnCount)
+    var cmpCount = [Int](repeating: 0, count: fnCount)
+    var failCount = [Int](repeating: 0, count: fnCount)
+
+    func record(_ fn: Int, _ i: Int, _ err: Double, _ ok: Bool, _ context: String) {
+        if ok {
+            maxErr[fn] = max(maxErr[fn], err)
+            cmpCount[fn] += 1
+        } else {
+            failCount[fn] += 1
+            if issues.count < 40 {
+                issues.append("\(fnNames[fn]): \(context) -> error \(err)")
+            }
+        }
+    }
+
+    for i in 0..<count {
+        let x = xs[i], y = ys[i]
+
+        // log
+        do {
+            let got = gpu(0, i)
+            if x > 0 {
+                let expected = log(x)
+                let tol = extreme(x) ? 1e-6 + 1e-7 * abs(expected)
+                                     : 1e-10 + 1e-12 * abs(expected)
+                record(0, i, abs(got - expected), abs(got - expected) <= tol,
+                       "log(\(x)) = \(got), expected \(expected)")
+            } else if x < 0 {
+                record(0, i, 0, isNan(got), "log(\(x)) = \(got), expected nan")
+            } else {
+                // x == 0: log(0) must be -inf (bit pattern 0xff800000 in hi)
+                let hiBits = Float(got).bitPattern
+                record(0, i, 0, hiBits == 0xff800000, "log(0) = \(got), expected -inf")
+            }
+        }
+
+        // exp (only within the documented cap window [-80, 34])
+        do {
+            let got = gpu(1, i)
+            if x >= -80 && x <= 34 {
+                let expected = exp(x)
+                let tol = 1e-11 * expected + 1e-300
+                record(1, i, abs(got - expected) / expected, abs(got - expected) <= tol,
+                       "exp(\(x)) = \(got), expected \(expected)")
+            } else if x == -100 {
+                record(1, i, 0, got == 0.0, "exp(-100) = \(got), expected 0 (underflow cap)")
+            } else if x == 40 {
+                record(1, i, 0, got >= 1e14 && got <= 1.1e15,
+                       "exp(40) = \(got), expected ~1e15 (overflow cap)")
+            }
+            // other out-of-window inputs: skipped by design
+        }
+
+        // cos / sin (exact reduction only while |x| <= 1e13)
+        let cosRef: (Double) -> Double = { Foundation.cos($0) }
+        let sinRef: (Double) -> Double = { Foundation.sin($0) }
+        for (fn, ref) in [(2, cosRef), (3, sinRef)] {
+            let got = gpu(fn, i)
+            if abs(x) <= 1e13 {
+                let expected = ref(x)
+                let tol = 1e-11 + 2e-14 * abs(x)
+                record(fn, i, abs(got - expected), abs(got - expected) <= tol,
+                       "\(fnNames[fn])(\(x)) = \(got), expected \(expected)")
+            } else {
+                record(fn, i, 0, !isNan(got) && abs(got) <= Double.greatestFiniteMagnitude,
+                       "\(fnNames[fn])(\(x)) = \(got), expected finite (noisy regime)")
+            }
+        }
+
+        // atan2 (C99 quadrant semantics)
+        do {
+            let got = gpu(4, i)
+            let expected = atan2(y, x)
+            let tol = (extreme(x) || extreme(y)) ? 1e-7 : 1e-10
+            record(4, i, abs(got - expected), abs(got - expected) <= tol,
+                   "atan2(\(y), \(x)) = \(got), expected \(expected)")
+        }
+
+        // sqrt
+        do {
+            let got = gpu(5, i)
+            if x >= 0 {
+                let expected = sqrt(x)
+                let tol = (extreme(x) ? 1e-7 : 1e-12) * expected
+                record(5, i, abs(got - expected) / max(expected, 1e-300),
+                       abs(got - expected) <= tol,
+                       "sqrt(\(x)) = \(got), expected \(expected)")
+            } else {
+                record(5, i, 0, got == 0.0, "sqrt(\(x)) = \(got), expected 0 (documented)")
+            }
+        }
+
+        // div / mul / add (skip float-range edge cases)
+        do {
+            let got = gpu(6, i)
+            let expected = x / y
+            let okRange = y != 0 && !isNan(expected) && abs(expected) <= 1e30 &&
+                          (expected == 0 || abs(expected) >= 1e-38)
+            if okRange {
+                let tol = ((extreme(x) || extreme(y)) ? 1e-7 : 1e-12) * abs(expected) + 1e-300
+                record(6, i, abs(got - expected) / abs(expected), abs(got - expected) <= tol,
+                       "\(x)/\(y) = \(got), expected \(expected)")
+            }
+        }
+        do {
+            let got = gpu(7, i)
+            let expected = x * y
+            let okRange = !isNan(expected) && abs(expected) <= 1e30 &&
+                          (expected == 0 || abs(expected) >= 1e-38)
+            if okRange {
+                let tol = ((extreme(x) || extreme(y)) ? 1e-7 : 1e-12) * abs(expected) + 1e-300
+                record(7, i, abs(got - expected) / abs(expected), abs(got - expected) <= tol,
+                       "\(x)*\(y) = \(got), expected \(expected)")
+            }
+        }
+        do {
+            let got = gpu(8, i)
+            let expected = x + y
+            let tol = 1e-12 * max(abs(x), abs(y)) + 1e-300
+            record(8, i, abs(got - expected) / max(abs(expected), max(abs(x), abs(y))),
+                   abs(got - expected) <= tol,
+                   "\(x)+\(y) = \(got), expected \(expected)")
+        }
+    }
+
+    print(String(format: "%-8@ %14@ %10@  %@",
+                 "func" as NSString, "max rel/abs err" as NSString,
+                 "checked" as NSString, "status" as NSString))
+    var allOK = issues.isEmpty
+    for fn in 0..<fnCount {
+        let status: String
+        if failCount[fn] > 0 {
+            status = "FAIL (\(failCount[fn]))"
+            allOK = false
+        } else if cmpCount[fn] == 0 {
+            status = "skipped"
+        } else {
+            status = "OK"
+        }
+        print(String(format: "%-8@ %14.3e %10d  %@",
+                     fnNames[fn] as NSString, maxErr[fn], cmpCount[fn], status as NSString))
+    }
+
+    // ---- 3. Chunk-index regression ----
+    // The host renders in chunks: one output buffer of `count` entries per
+    // chunk, read back at [0, count). Kernels must index color[] by tid
+    // (chunk-local). A kernel writing color[T] (absolute) would scribble past
+    // the end of the buffer and leave entries unwritten. Dispatch with
+    // tOffset = 3 against a sentinel-filled buffer to catch that.
+    for kernel in ["fillColorPaletteDF", "fillColorPaletteF"] {
+        var cp = Params()
+        cp.reStart = DFPair(hi: -2.0, lo: 0.0)
+        cp.reEnd = DFPair(hi: 2.0, lo: 0.0)
+        cp.imStart = DFPair(hi: -2.0, lo: 0.0)
+        cp.imEnd = DFPair(hi: 2.0, lo: 0.0)
+        cp.convRadius = DFPair(hi: 0.001, lo: 0.0)
+        cp.n = 12; cp.H = 5; cp.W = 7; cp.maxIter = 60; cp.tOffset = 3
+        let sentinels = [Int32](repeating: 0x7FFF, count: 12)
+        guard let pbuf = renderer.device.makeBuffer(bytes: &cp,
+                                                    length: MemoryLayout<Params>.stride,
+                                                    options: .storageModeShared),
+              let obuf = renderer.device.makeBuffer(bytes: sentinels,
+                                                    length: 12 * 4,
+                                                    options: .storageModeShared) else {
+            throw PTError("buffer allocation failed in selftest (chunk-index check)")
+        }
+        // Threads 0..8 map to T = 3..11 (< n) and must write color[0..9).
+        // Threads 9..63 map to T >= n and must not write.
+        try renderer.dispatch(kernel: kernel, buffers: [(obuf, 0), (pbuf, 1)],
+                              gridThreads: 12, threadgroup: 64)
+        let out = obuf.contents().assumingMemoryBound(to: Int32.self)
+        let before = issues.count
+        for i in 0..<9 where out[i] == 0x7FFF {
+            issues.append("\(kernel): color[\(i)] unwritten with tOffset=3 " +
+                          "(kernel indexing by absolute T instead of tid)")
+        }
+        for i in 0..<9 where out[i] < 0 || out[i] > 255 {
+            issues.append("\(kernel): color[\(i)] = \(out[i]) outside [0, 255]")
+        }
+        for i in 9..<12 where out[i] != 0x7FFF {
+            issues.append("\(kernel): color[\(i)] written despite T >= n")
+        }
+        print("chunk-index(\(kernel)): \(issues.count == before ? "OK" : "FAIL")")
+    }
+
+    if !issues.isEmpty { allOK = false }
+    if allOK {
+        print("SELFTEST PASSED")
+        return 0
+    } else {
+        print("SELFTEST FAILED (\(issues.count) issue(s)):")
+        for msg in issues { print("  - \(msg)") }
+        return 1
+    }
+}
+
+// ----------------------------------------------------------------------------
+// CLI
+// ----------------------------------------------------------------------------
+
+struct Options {
+    var sharpness: Int?
+    var maxIter: Int?
+    var centerRe: Double?
+    var centerIm: Double?
+    var epsilon: Double?        // single: domain half-size
+    var epsilon1: Double?       // linzoom: start epsilon
+    var epsilonN: Double?       // linzoom: end epsilon
+    var domain: [Double]?       // color: reStart reEnd imStart imEnd
+    var precision: Int?         // color: convergence radius = 10^-precision
+    var frames: Int?            // linzoom: total frame count
+    var frame: Int?             // single: frame number (filename); linzoom: render only this frame
+    var out: String?
+    var raw: String?             // write raw PTFR frames instead of PNG (GUI use)
+    var precisionMode: PrecisionMode = .auto
+    var shaders: String?
+}
+
+func printUsage() {
+    let usage = """
+    powertower-metal — Metal port of the CUDA power-tower fractal renderer
+
+    Usage: powertower-metal <command> [options]
+
+    Commands:
+      single     Render one frame (main.cu defaults)      -> output/ZoomSpiral5.png
+      linzoom    Render zoom-video frames (linzoom.cu)    -> video6/ZoomSpiral%05d.png
+      color      Convergence coloring (color.cu defaults) -> ZoomIslesharp.png
+      selftest   Verify GPU double-float math vs CPU doubles, and struct layout
+
+    Options:
+      --sharpness N        Image width in pixels
+      --max-iter N         Maximum iterations
+      --center RE IM       Domain center (single, linzoom)
+      --epsilon E          Domain half-size (single)
+      --epsilon1 E         Start epsilon (linzoom, default 3)
+      --epsilonN E         End epsilon (linzoom, default 1e-9)
+      --domain R0 R1 I0 I1 Explicit domain (color)
+      --precision N        Convergence radius exponent, radius = 10^-N (color, default 3)
+      --frames N           Total frame count (linzoom, default 1000)
+      --frame N            single: frame number for the filename (default 5)
+                           linzoom: render only frame N
+      --out TEMPLATE       Output path; %d-style specs are filled with the frame number
+      --raw PATH           Write a raw PTFR frame (RGBA8 + header) instead of PNG;
+                           consumed by the powtowfrac-gui explorer
+      --df                 Force double-float kernels (faithful, slower)
+      --fast               Force plain float32 kernels (fast, ~24-bit coordinates)
+      --shaders PATH       Path to Shaders.metal (default: search next to the binary)
+      -h, --help           Show this help
+
+    Defaults match the original CUDA programs:
+      single : 4000px, maxIter 10000, center -0.0805335270615 + 0.000000426876074501i,
+               epsilon 1.25107482035e-06
+      linzoom: 1000px, maxIter 150, center -1, 1000 frames, epsilon 3 -> 1e-09
+      color  : 2000px, maxIter 20000, precision 3, domain [-0.193,-0.183] x [0.23,0.24]
+
+    Precision: by default the host picks float32 kernels when pixel steps are
+    comfortably representable in float32, and double-float (~48-bit) kernels
+    otherwise (deep zooms). See metal/README.md for details and known
+    divergences from the CUDA originals.
+
+    Examples:
+      powertower-metal single
+      powertower-metal single --sharpness 2000 --max-iter 20000
+      powertower-metal linzoom --frames 200 --frame 150
+      powertower-metal color --sharpness 1000
+      powertower-metal selftest
+    """
+    print(usage)
+}
+
+func parseOptions() throws -> (String, Options) {
+    var args = Array(CommandLine.arguments.dropFirst())
+    var command: String?
+    var o = Options()
+
+    func needValue(_ flag: String) throws -> String {
+        guard let v = args.first else {
+            throw PTError("\(flag) requires a value")
+        }
+        args.removeFirst()
+        return v
+    }
+    func parseInt(_ flag: String) throws -> Int {
+        let s = try needValue(flag)
+        guard let v = Int(s) else { throw PTError("\(flag) expects an integer, got '\(s)'") }
+        return v
+    }
+    func parseDouble(_ flag: String) throws -> Double {
+        let s = try needValue(flag)
+        guard let v = Double(s) else { throw PTError("\(flag) expects a number, got '\(s)'") }
+        return v
+    }
+
+    while let a = args.first {
+        args.removeFirst()
+        switch a {
+        case "-h", "--help":
+            printUsage()
+            exit(0)
+        case "--sharpness": o.sharpness = try parseInt(a)
+        case "--max-iter":  o.maxIter = try parseInt(a)
+        case "--center":
+            o.centerRe = try parseDouble(a + " <re>")
+            o.centerIm = try parseDouble(a + " <im>")
+        case "--epsilon":   o.epsilon = try parseDouble(a)
+        case "--epsilon1":  o.epsilon1 = try parseDouble(a)
+        case "--epsilonN":  o.epsilonN = try parseDouble(a)
+        case "--domain":
+            var vals = [Double]()
+            for _ in 0..<4 { vals.append(try parseDouble(a)) }
+            o.domain = vals
+        case "--precision": o.precision = try parseInt(a)
+        case "--frames":    o.frames = try parseInt(a)
+        case "--frame":     o.frame = try parseInt(a)
+        case "--out":       o.out = try needValue(a)
+        case "--raw":       o.raw = try needValue(a)
+        case "--df":
+            guard o.precisionMode != .fast else { throw PTError("--df and --fast are mutually exclusive") }
+            o.precisionMode = .df
+        case "--fast":
+            guard o.precisionMode != .df else { throw PTError("--df and --fast are mutually exclusive") }
+            o.precisionMode = .fast
+        case "--shaders":   o.shaders = try needValue(a)
+        default:
+            if a.hasPrefix("-") { throw PTError("unknown option '\(a)' (try --help)") }
+            guard command == nil else { throw PTError("unexpected argument '\(a)'") }
+            command = a
+        }
+    }
+
+    guard let cmd = command else {
+        printUsage()
+        throw PTError("no command given")
+    }
+    switch cmd {
+    case "single", "linzoom", "color", "selftest":
+        return (cmd, o)
+    default:
+        throw PTError("unknown command '\(cmd)' (try --help)")
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Entry point
+// ----------------------------------------------------------------------------
+
+do {
+    let (command, options) = try parseOptions()
+    let code: Int32
+    switch command {
+    case "single":   code = try cmdSingle(o: options)
+    case "linzoom":  code = try cmdLinzoom(o: options)
+    case "color":    code = try cmdColor(o: options)
+    case "selftest": code = try runSelftest(o: options)
+    default:         code = 1
+    }
+    exit(code)
+} catch {
+    FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+    exit(1)
+}
