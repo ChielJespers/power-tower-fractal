@@ -536,11 +536,59 @@ df pixel_im(constant Params& p, int x, int y) {
 // and the 700 margin. The capped df_exp only ever *increases* bound,
 // keeping the test conservative. NaN inputs fail every comparison,
 // disabling the shortcut.
+//
+// Cycle detection (DF palette kernel only): a period-p orbit (p = 2..8) is
+// trapped the same way. Every 16 passes, a 9-slot threadgroup ring of the
+// last orbit points supplies the smallest p with
+//   d_p^2 = |w_n - w_{n-p}|^2 < convRadius^2.
+// Then a disk-invariance proof shows the orbit can never escape. Let
+//   r_0 = max(4*d_p, floor),  D_0 = disk(w_n, r_0)     (floor 1e-9)
+// and propagate disks D_i = disk(c_i, r_i) for i = 1..p, where the center
+// c_i = f^i(w_n) is iterated with the *same ops as the main loop* (so
+// c_p == w_{n+p} bitwise) and the radius follows the mean-value inequality
+//   r_i = r_{i-1} * sup|f'| over disk(c_{i-1}, r_{i-1}) * (1 + 1e-6) + slack,
+//   sup|f'| = |Log c| * exp(pm_{i-1}),  pm = sup Re(z*Log c) on the disk
+//          = Re(c_{i-1}*Log c) + r_{i-1}*|Log c|   (linear, so exact)
+//   slack  = 1e-12*(1+|c_{i-1}|).
+// Hence f^i(D_0) ⊆ D_i for all i. If containment holds,
+//   |c_p - c_0| + r_p <= r_0,
+// then f^p(D_0) ⊆ D_0: D_0 is forward-invariant, so the orbit starting at
+// w_n ∈ D_0 never leaves it. No-escape: every future point w_{n+k},
+// k = m*p + j, lies in f^j(D_0) ⊆ D_j, where powerRe <= pm_j; the proof
+// rejects (trapped = false) as soon as pm_j >= EXP_CAP_X, so on acceptance
+// every orbit point satisfies powerRe <= 34.54 << 700: toggleOverflow never
+// fires and the unmodified kernel would run the pixel to maxIter → 255.
+// The EXP_CAP_X reject also keeps df_exp in its exact (uncapped) regime, so
+// sup|f'| is sound (a capped exp would *underestimate* M and break the
+// radius bound), and it prevents exp overflow. Underflow (exp → 0) leaves
+// r_i = slack; the true spread there is < r*|Log c|*1e-38, which exceeds
+// slack only for r > 3e25 — but then the *previous* pm already satisfied
+// pm >= r*|Log c| - |c|*|Log c| with |c| <= e^34.54 = 1e15, so pm >
+// EXP_CAP_X and the step was rejected first. The containment comparison and
+// the pm test are written NaN-closed: any NaN fails the proof, disabling the
+// shortcut.
+//
+// The F kernel deliberately keeps no cycle detection: either history scheme
+// (18KB/threadgroup ring, or 16 loop-carried registers) costs it ~30% —
+// the float kernel is register/issue-bound, so history management and the
+// scan dominate — while only ~24% of its bounded pixels ever trap, a net
+// loss. The DF kernel, by contrast, is exp-bound, and cycle detection wins
+// 1.6x on cycle-heavy views.
+//
+// Retry gate: weakly attracting cycles (|mu| ~ 0.999) satisfy d_p^2 <
+// convRadius^2 long before they are lock-tight, and their containment
+// structurally fails at every attempt (the slack term keeps r_p >
+// r_0 - d_p). Re-attempting every 16 passes would waste ~5% on bounded
+// views, so a failed proof records gate16 = d_p^2/16 and the pixel only
+// re-attempts once d_p^2 < gate16 — d_p^2 then shrinks geometrically, so
+// attempts are geometrically sparse (once per ~16x closer), while strongly
+// attracting cycles pass on the first attempt.
 // ============================================================================
 
 kernel void fillColorPaletteDF(device int* color [[buffer(0)]],
                                constant Params& p [[buffer(1)]],
-                               uint tid [[thread_position_in_grid]]) {
+                               uint tid [[thread_position_in_grid]],
+                               uint tgid [[thread_position_in_threadgroup]]) {
     uint T = tid + uint(p.tOffset);
     if (T >= uint(p.n)) return;
     int x = int(T) % p.H;
@@ -561,6 +609,16 @@ kernel void fillColorPaletteDF(device int* color [[buffer(0)]],
         df lc2 = df_add(df_mul(logRe, logRe), df_mul(logIm, logIm)); // |Log c|^2
         df nextRe = re, nextIm = im;
         bool toggleOverflow = false;
+        // Cycle-detection state (see block comment above): a 9-slot ring of
+        // the last orbit points (9 slots, not 8, so w_{n-8} survives next
+        // to w_n and periods 2..8 are all reachable), plus a retry gate
+        // holding d_p^2/16 of the last failed candidate. The ring lives in
+        // threadgroup memory, strided by tgid: 36 floats per thread (9 slots
+        // x df x (re, im)); 64 threads matches the host's DF threadgroup.
+        threadgroup float ring[64 * 36];
+        uint rbase = tgid * 36;
+        uint slot = 0;
+        df gate16 = df{1e28f, 0.0f};        // >> any cr2: first attempt free
         while (iters < p.maxIter && !toggleOverflow) {
             df curRe = nextRe, curIm = nextIm;                       // w_{n-1}
             df powerRe = df_sub(df_mul(curRe, logRe), df_mul(curIm, logIm));
@@ -571,6 +629,11 @@ kernel void fillColorPaletteDF(device int* color [[buffer(0)]],
             nextRe = df_mul(e, cs.c);
             nextIm = df_mul(e, cs.s);
             iters += 1;
+            slot += 1; if (slot == 9) slot = 0;          // slot = iters % 9
+            ring[rbase + slot * 4]     = nextRe.hi;
+            ring[rbase + slot * 4 + 1] = nextRe.lo;
+            ring[rbase + slot * 4 + 2] = nextIm.hi;
+            ring[rbase + slot * 4 + 3] = nextIm.lo;
             // Convergence shortcut (see block comment above): every 16
             // passes, test whether the orbit is trapped near a fixed point.
             if ((iters & 15) == 0 && !toggleOverflow) {
@@ -587,6 +650,77 @@ kernel void fillColorPaletteDF(device int* color [[buffer(0)]],
                         color[tid] = 255;    // trapped: provably runs to maxIter
                         return;
                     }
+                }
+                // Cycle detection (see block comment above): smallest period
+                // p in 2..8 with |w_n - w_{n-p}|^2 < convRadius^2, then a
+                // disk-invariance proof that the orbit can never escape.
+                int cp = 0;
+                df dp2 = df{0.0f, 0.0f};
+                for (int q = 2; q <= 8; q++) {
+                    uint s = slot + 9u - uint(q);
+                    if (s >= 9u) s -= 9u;                 // slot of w_{n-q}
+                    df orr = df{ring[rbase + s * 4], ring[rbase + s * 4 + 1]};
+                    df oim = df{ring[rbase + s * 4 + 2], ring[rbase + s * 4 + 3]};
+                    df dr = df_sub(nextRe, orr);
+                    df di = df_sub(nextIm, oim);
+                    df d2 = df_add(df_mul(dr, dr), df_mul(di, di));
+                    if (df_lt(d2, cr2)) {
+                        cp = q; dp2 = d2;
+                        break;
+                    }
+                }
+                // Retry gate: after a failed proof, only re-attempt once
+                // d_p^2 has dropped 16x below the failed value, so weakly
+                // attracting cycles are tried rarely instead of every check.
+                if (cp > 0 && df_lt(dp2, gate16)) {
+                    df lmag = df_sqrt(lc2);
+                    df four = df_mul(df{4.0f, 0.0f}, df_sqrt(dp2));
+                    df r = four;                          // r_0 = max(4*d_p, floor)
+                    if (df_lt(four, df{1e-9f, 0.0f})) r = df{1e-9f, 0.0f};
+                    df cRe = nextRe, cIm = nextIm;        // c_0 = w_n
+                    df rp = r;
+                    bool trapped = true;
+                    for (int j = 1; j <= cp; j++) {
+                        // pm = sup Re(z*Log c) over disk(c_{j-1}, rp). The
+                        // reject at EXP_CAP_X keeps df_exp in its exact
+                        // (uncapped) regime, so M below is a sound sup|f'|
+                        // bound, and it doubles as the no-escape guard
+                        // (34.5 << 700 >> any rounding drift).
+                        df pm = df_add(df_sub(df_mul(cRe, logRe), df_mul(cIm, logIm)),
+                                       df_mul(rp, lmag));
+                        if (!df_lt(pm, df{EXP_CAP_X, 0.0f})) { trapped = false; break; }
+                        // Advance the center one exact orbit step (same ops
+                        // as the main loop, so c_j == w_{n+j} bitwise).
+                        df pRe = df_sub(df_mul(cRe, logRe), df_mul(cIm, logIm));
+                        df pIm = df_add(df_mul(cRe, logIm), df_mul(cIm, logRe));
+                        cis cs2 = df_cis(pIm);
+                        df ep = df_exp(pRe);
+                        df nRe = df_mul(ep, cs2.c);
+                        df nIm = df_mul(ep, cs2.s);
+                        // Radius bound: r_j = r_{j-1} * sup|f'| * (1+1e-6)
+                        // + 1e-12*(1+|c_{j-1}|) slack for rounding drift.
+                        df M = df_mul(lmag, df_exp(pm));
+                        df wmag = df_sqrt(df_add(df_mul(cRe, cRe), df_mul(cIm, cIm)));
+                        df slack = df_mul(df{1e-12f, 0.0f},
+                                          df_add(wmag, df{1.0f, 0.0f}));
+                        rp = df_add(df_mul(df_mul(rp, M), df{1.000001f, 0.0f}), slack);
+                        cRe = nRe; cIm = nIm;
+                    }
+                    if (trapped) {
+                        // Containment: |c_p - c_0| + r_p <= r_0 makes
+                        // f^p(D_0) a subset of D_0, so the orbit never
+                        // leaves D_0 and never escapes (all its points sit
+                        // in some disk(c_j, r_j) with powerRe <= pm_j <=
+                        // EXP_CAP_X = 34.5 << 700).
+                        df dcr = df_sub(cRe, nextRe);
+                        df dci = df_sub(cIm, nextIm);
+                        df dcl = df_sqrt(df_add(df_mul(dcr, dcr), df_mul(dci, dci)));
+                        if (df_lt(df_add(dcl, rp), r)) {
+                            color[tid] = 255;    // cycle-trapped: runs to maxIter
+                            return;
+                        }
+                    }
+                    gate16 = df_mul(dp2, df{0.0625f, 0.0f});   // throttle retries
                 }
             }
         }
