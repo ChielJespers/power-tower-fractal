@@ -668,21 +668,29 @@ func runSelftest(o: Options) throws -> Int32 {
 
     let fnNames = ["log", "exp", "cos", "sin", "atan2", "sqrt", "div", "mul", "add"]
 
-    // The GPU flushes subnormals to zero. DF ops whose Dekker-split or
-    // Newton intermediates go subnormal (operands outside [1e-20, 1e20])
-    // degrade gracefully to ~30 bits instead of 48. The renderer never
+    // The GPU flushes subnormal results of ordinary arithmetic to zero. DF
+    // ops whose intermediates go subnormal (operands outside [1e-20, 1e20])
+    // degrade gracefully instead of reaching 48 bits. The renderer never
     // operates in that regime (iteration components stay well inside), so
     // only these synthetic vectors get the coarse tolerance.
     func extreme(_ v: Double) -> Bool { abs(v) > 1e20 || (v != 0 && abs(v) < 1e-20) }
 
-    var maxErr = [Double](repeating: 0, count: fnCount)
+    var maxErr = [Double](repeating: 0, count: fnCount)   // well-conditioned inputs
+    var maxErrX = [Double](repeating: 0, count: fnCount)  // extreme synthetic inputs
     var cmpCount = [Int](repeating: 0, count: fnCount)
+    var cmpCountX = [Int](repeating: 0, count: fnCount)
     var failCount = [Int](repeating: 0, count: fnCount)
 
-    func record(_ fn: Int, _ i: Int, _ err: Double, _ ok: Bool, _ context: String) {
+    func record(_ fn: Int, _ i: Int, _ err: Double, _ ok: Bool,
+                _ extremeInput: Bool, _ context: String) {
         if ok {
-            maxErr[fn] = max(maxErr[fn], err)
-            cmpCount[fn] += 1
+            if extremeInput {
+                maxErrX[fn] = max(maxErrX[fn], err)
+                cmpCountX[fn] += 1
+            } else {
+                maxErr[fn] = max(maxErr[fn], err)
+                cmpCount[fn] += 1
+            }
         } else {
             failCount[fn] += 1
             if issues.count < 40 {
@@ -702,13 +710,15 @@ func runSelftest(o: Options) throws -> Int32 {
                 let tol = extreme(x) ? 1e-6 + 1e-7 * abs(expected)
                                      : 1e-10 + 1e-12 * abs(expected)
                 record(0, i, abs(got - expected), abs(got - expected) <= tol,
-                       "log(\(x)) = \(got), expected \(expected)")
+                       extreme(x), "log(\(x)) = \(got), expected \(expected)")
             } else if x < 0 {
-                record(0, i, 0, isNan(got), "log(\(x)) = \(got), expected nan")
+                record(0, i, 0, isNan(got), extreme(x),
+                       "log(\(x)) = \(got), expected nan")
             } else {
                 // x == 0: log(0) must be -inf (bit pattern 0xff800000 in hi)
                 let hiBits = Float(got).bitPattern
-                record(0, i, 0, hiBits == 0xff800000, "log(0) = \(got), expected -inf")
+                record(0, i, 0, hiBits == 0xff800000, extreme(x),
+                       "log(0) = \(got), expected -inf")
             }
         }
 
@@ -719,11 +729,12 @@ func runSelftest(o: Options) throws -> Int32 {
                 let expected = exp(x)
                 let tol = 1e-11 * expected + 1e-300
                 record(1, i, abs(got - expected) / expected, abs(got - expected) <= tol,
-                       "exp(\(x)) = \(got), expected \(expected)")
+                       false, "exp(\(x)) = \(got), expected \(expected)")
             } else if x == -100 {
-                record(1, i, 0, got == 0.0, "exp(-100) = \(got), expected 0 (underflow cap)")
+                record(1, i, 0, got == 0.0, false,
+                       "exp(-100) = \(got), expected 0 (underflow cap)")
             } else if x == 40 {
-                record(1, i, 0, got >= 1e14 && got <= 1.1e15,
+                record(1, i, 0, got >= 1e14 && got <= 1.1e15, false,
                        "exp(40) = \(got), expected ~1e15 (overflow cap)")
             }
             // other out-of-window inputs: skipped by design
@@ -738,10 +749,10 @@ func runSelftest(o: Options) throws -> Int32 {
                 let expected = ref(x)
                 let tol = 1e-11 + 2e-14 * abs(x)
                 record(fn, i, abs(got - expected), abs(got - expected) <= tol,
-                       "\(fnNames[fn])(\(x)) = \(got), expected \(expected)")
+                       false, "\(fnNames[fn])(\(x)) = \(got), expected \(expected)")
             } else {
                 record(fn, i, 0, !isNan(got) && abs(got) <= Double.greatestFiniteMagnitude,
-                       "\(fnNames[fn])(\(x)) = \(got), expected finite (noisy regime)")
+                       false, "\(fnNames[fn])(\(x)) = \(got), expected finite (noisy regime)")
             }
         }
 
@@ -751,6 +762,7 @@ func runSelftest(o: Options) throws -> Int32 {
             let expected = atan2(y, x)
             let tol = (extreme(x) || extreme(y)) ? 1e-7 : 1e-10
             record(4, i, abs(got - expected), abs(got - expected) <= tol,
+                   extreme(x) || extreme(y),
                    "atan2(\(y), \(x)) = \(got), expected \(expected)")
         }
 
@@ -761,10 +773,11 @@ func runSelftest(o: Options) throws -> Int32 {
                 let expected = sqrt(x)
                 let tol = (extreme(x) ? 1e-7 : 1e-12) * expected
                 record(5, i, abs(got - expected) / max(expected, 1e-300),
-                       abs(got - expected) <= tol,
+                       abs(got - expected) <= tol, extreme(x),
                        "sqrt(\(x)) = \(got), expected \(expected)")
             } else {
-                record(5, i, 0, got == 0.0, "sqrt(\(x)) = \(got), expected 0 (documented)")
+                record(5, i, 0, got == 0.0, extreme(x),
+                       "sqrt(\(x)) = \(got), expected 0 (documented)")
             }
         }
 
@@ -777,6 +790,7 @@ func runSelftest(o: Options) throws -> Int32 {
             if okRange {
                 let tol = ((extreme(x) || extreme(y)) ? 1e-7 : 1e-12) * abs(expected) + 1e-300
                 record(6, i, abs(got - expected) / abs(expected), abs(got - expected) <= tol,
+                       extreme(x) || extreme(y),
                        "\(x)/\(y) = \(got), expected \(expected)")
             }
         }
@@ -788,6 +802,7 @@ func runSelftest(o: Options) throws -> Int32 {
             if okRange {
                 let tol = ((extreme(x) || extreme(y)) ? 1e-7 : 1e-12) * abs(expected) + 1e-300
                 record(7, i, abs(got - expected) / abs(expected), abs(got - expected) <= tol,
+                       extreme(x) || extreme(y),
                        "\(x)*\(y) = \(got), expected \(expected)")
             }
         }
@@ -796,27 +811,36 @@ func runSelftest(o: Options) throws -> Int32 {
             let expected = x + y
             let tol = 1e-12 * max(abs(x), abs(y)) + 1e-300
             record(8, i, abs(got - expected) / max(abs(expected), max(abs(x), abs(y))),
-                   abs(got - expected) <= tol,
+                   abs(got - expected) <= tol, false,
                    "\(x)+\(y) = \(got), expected \(expected)")
         }
     }
 
-    print(String(format: "%-8@ %14@ %10@  %@",
-                 "func" as NSString, "max rel/abs err" as NSString,
-                 "checked" as NSString, "status" as NSString))
+    // Two error columns: well-conditioned inputs (the regime the renderer
+    // lives in) and the synthetic extreme vectors, whose coarse tolerance
+    // otherwise dominates a single "max err" column and makes the real
+    // accuracy look orders of magnitude worse than it is.
+    print(String(format: "%-8@ %16@ %16@ %8@  %@",
+                 "func" as NSString, "max err (normal)" as NSString,
+                 "max err (extreme)" as NSString, "checked" as NSString,
+                 "status" as NSString))
     var allOK = issues.isEmpty
     for fn in 0..<fnCount {
         let status: String
         if failCount[fn] > 0 {
             status = "FAIL (\(failCount[fn]))"
             allOK = false
-        } else if cmpCount[fn] == 0 {
+        } else if cmpCount[fn] + cmpCountX[fn] == 0 {
             status = "skipped"
         } else {
             status = "OK"
         }
-        print(String(format: "%-8@ %14.3e %10d  %@",
-                     fnNames[fn] as NSString, maxErr[fn], cmpCount[fn], status as NSString))
+        let errX = cmpCountX[fn] > 0
+            ? String(format: "%16.3e", maxErrX[fn])
+            : String(format: "%16@", "-" as NSString)
+        print(String(format: "%-8@ %16.3e %@ %8d  %@",
+                     fnNames[fn] as NSString, maxErr[fn], errX as NSString,
+                     cmpCount[fn] + cmpCountX[fn], status as NSString))
     }
 
     // ---- 3. Chunk-index regression ----
