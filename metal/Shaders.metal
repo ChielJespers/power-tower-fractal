@@ -1766,6 +1766,146 @@ kernel void refOrbitDeep(device df* orb [[buffer(0)]],
     prref[p.maxIter] = 1.0f;                       // valid
 }
 
+// Deep-zoom perturbation: the same float32 delta iteration as
+// fillColorPalettePerturb, but the per-pixel setup avoids the DF pixel
+// coordinates entirely — at deep eps those round every pixel onto the center
+// (df carries ~48 bits; pixel offsets below |c|*2^-48 vanish). Instead the
+// pixel offset is built exactly from the fpx epsilon:
+//   offset = eps * (2x/W - 1,  1 - 2y/H)          (matches pixel_re/im for
+//                                                  the square c±eps domain)
+//   delta_0 = offset                              (W_0 = c_ref, so
+//                                                  c - W_0 = offset exactly)
+//   dL = Log(1 + u) - 0 with u = offset / c_ref, via the 3-term series
+//   u - u^2/2 + u^3/3. The host only engages this kernel when
+//   |c_ref| >= 64*eps, so |u| <= sqrt(2)/64 and the truncation error
+//   u^4/4 <= 6e-9 absolute — far below the float32 delta noise floor.
+//
+// The handoff DF fallback also avoids pixel coordinates: W_0 = orb[2..3]
+// (starting from c_ref instead of c_ref+offset loses ~eps absolute, which is
+// ~2^-48 of a df ulp at these scales) and Log c = orb[0..1] + dL (the series
+// dL carries the per-pixel offset information the df sum would drop).
+//
+// The CUDA all-zero-c shade-0 quirk cannot trigger here: it needs a pixel
+// coordinate of exactly zero, i.e. |offset| = |c_ref|, which the host's
+// |c_ref| >= 64*eps guard rules out.
+//
+// center buffer (24 uints): centerRe[0..7], centerIm[8..15], epsRe[16..23] —
+// eps arrives via the buffer, not Params, for the same MTLCompilerService
+// reasons documented at refOrbitDeepLref.
+kernel void fillColorPalettePerturbDeep(device int* color [[buffer(0)]],
+                                        constant Params& p [[buffer(1)]],
+                                        device const df* orb [[buffer(2)]],
+                                        device const float* prref [[buffer(3)]],
+                                        constant uint* center [[buffer(4)]],
+                                        uint tid [[thread_position_in_grid]]) {
+    uint T = tid + uint(p.tOffset);
+    if (T >= uint(p.n)) return;
+    int x = int(T) % p.H;
+    int y = int(T) / p.H;
+
+    fpx epsFx;
+    for (int k = 0; k < 8; k++) epsFx.v[k] = center[16 + k];
+    df eps = fpx_to_df(epsFx);
+
+    // Pixel offset from the domain center, in the pixel_re/im mapping of the
+    // square c±eps domain (re grows with x, im shrinks with y).
+    df xr = df{(float)x, 0.0f}, yr = df{(float)y, 0.0f};
+    df scaleRe = df_sub(df_mul(df_div(df{2.0f, 0.0f}, df{(float)p.W, 0.0f}), xr),
+                        df{1.0f, 0.0f});
+    df scaleIm = df_sub(df{1.0f, 0.0f},
+                        df_mul(df_div(df{2.0f, 0.0f}, df{(float)p.H, 0.0f}), yr));
+    df oRe = df_mul(scaleRe, eps);
+    df oIm = df_mul(scaleIm, eps);
+
+    // c_ref = W_0 = orb[2..3]. u = offset / c_ref (complex df division).
+    df cr = orb[2], ci = orb[3];
+    df m2 = df_add(df_mul(cr, cr), df_mul(ci, ci));
+    df uRe = df_div(df_add(df_mul(oRe, cr), df_mul(oIm, ci)), m2);
+    df uIm = df_div(df_sub(df_mul(oIm, cr), df_mul(oRe, ci)), m2);
+
+    // dL = Log(1 + u) ≈ u - u^2/2 + u^3/3 (complex, 3-term series).
+    df u2Re = df_sub(df_mul(uRe, uRe), df_mul(uIm, uIm));
+    df u2Im = df_add(df_mul(uRe, uIm), df_mul(uIm, uRe));
+    df u3Re = df_sub(df_mul(u2Re, uRe), df_mul(u2Im, uIm));
+    df u3Im = df_add(df_mul(u2Re, uIm), df_mul(u2Im, uRe));
+    df dLre = df_add(df_sub(uRe, df_mul(df{0.5f, 0.0f}, u2Re)),
+                     df_mul(df{0.33333334f, 0.0f}, u3Re));
+    df dLim = df_add(df_sub(uIm, df_mul(df{0.5f, 0.0f}, u2Im)),
+                     df_mul(df{0.33333334f, 0.0f}, u3Im));
+
+    float Lr  = orb[0].hi + orb[0].lo;
+    float Li  = orb[1].hi + orb[1].lo;
+    float dLr = dLre.hi + dLre.lo;
+    float dLi = dLim.hi + dLim.lo;
+    float dre = oRe.hi + oRe.lo;
+    float dim = oIm.hi + oIm.lo;
+
+    // Exact float32 delta iteration — identical to fillColorPalettePerturb
+    // (see the block comment above that kernel for the derivation).
+    bool handoff = false;
+    const float DM2 = PERT_DELTA_MAX * PERT_DELTA_MAX;
+    for (int k = 0; k < p.maxIter; k++) {
+        df W0r = orb[2 + 2 * k],     W0i = orb[3 + 2 * k];       // W_k
+        df W1r = orb[4 + 2 * k],     W1i = orb[5 + 2 * k];       // W_{k+1}
+        float w0r = W0r.hi + W0r.lo, w0i = W0i.hi + W0i.lo;
+        float w1r = W1r.hi + W1r.lo, w1i = W1i.hi + W1i.lo;
+        // eps = W_k * dL + delta * L
+        float er = w0r * dLr - w0i * dLi + dre * Lr - dim * Li;
+        float ei = w0r * dLi + w0i * dLr + dre * Li + dim * Lr;
+        float pre = prref[k] + er;
+        // Negated <= tests: NaN trips the handoff too (safe direction).
+        if (!(pre <= POW700 - PERT_MARGIN)) { handoff = true; break; }
+        if (!(dre * dre + dim * dim <= DM2)) { handoff = true; break; }
+        // em1 = exp(eps) - 1
+        float mr, mi;
+        if (er * er + ei * ei < 0.0625f) {
+            // 5th-order series, Horner with real coefficients:
+            // em1 = eps * (1 + eps*(1/2 + eps*(1/6 + eps*(1/24 + eps/120))))
+            float qr = 1.0f / 120.0f, qi = 0.0f;
+            float tr, ti;
+            tr = er * qr - ei * qi; ti = er * qi + ei * qr; qr = 1.0f / 24.0f + tr; qi = ti;
+            tr = er * qr - ei * qi; ti = er * qi + ei * qr; qr = 1.0f / 6.0f  + tr; qi = ti;
+            tr = er * qr - ei * qi; ti = er * qi + ei * qr; qr = 0.5f + tr;          qi = ti;
+            tr = er * qr - ei * qi; ti = er * qi + ei * qr; qr = 1.0f + tr;          qi = ti;
+            mr = er * qr - ei * qi;
+            mi = er * qi + ei * qr;
+        } else {
+            float t = exp(er);
+            mr = t * cos(ei) - 1.0f;
+            mi = t * sin(ei);
+        }
+        // delta_{k+1} = W_{k+1} * em1
+        float nr = w1r * mr - w1i * mi;
+        float ni = w1r * mi + w1i * mr;
+        dre = nr;
+        dim = ni;
+    }
+    if (!handoff) {
+        color[tid] = 255;    // completed: provably never escapes (see above)
+        return;
+    }
+
+    // Exact DF fallback from the reference state + series dL (see above).
+    df logRe = df_add(orb[0], dLre);
+    df logIm = df_add(orb[1], dLim);
+    df nextRe = cr, nextIm = ci;
+    bool toggleOverflow = false;
+    int iters = 0;
+    while (iters < p.maxIter && !toggleOverflow) {
+        df powerRe = df_sub(df_mul(nextRe, logRe), df_mul(nextIm, logIm));
+        df powerIm = df_add(df_mul(nextRe, logIm), df_mul(nextIm, logRe));
+        if (df_gt_c(powerRe, POW700)) toggleOverflow = true;
+        cis cs = df_cis(powerIm);
+        df e = df_exp(powerRe);
+        nextRe = df_mul(e, cs.c);
+        nextIm = df_mul(e, cs.s);
+        iters += 1;
+    }
+    int shade = (255 * iters) / p.maxIter;
+    // color[] is chunk-local: index by tid, not by the absolute T.
+    color[tid] = shade;
+}
+
 // ============================================================================
 // Convergence mode (color.cu): output = color code.
 //   0 black (converged)  1 white  2 maroon  3 olive  4 red  5 green

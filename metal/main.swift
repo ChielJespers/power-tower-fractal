@@ -422,6 +422,90 @@ func renderPerturbation(renderer: Renderer, params: Params) throws -> [Int32]? {
                                extraBuffers: [(orbBuf, 2), (prrefBuf, 3)])
 }
 
+/// Deep-zoom inputs: the exact decimal strings for center/epsilon, parsed to
+/// fpx limbs on the host so coordinates reach the GPU bit-exact.
+struct DeepSpec {
+    let centerRe: String
+    let centerIm: String
+    let eps: String
+}
+
+/// Deep-zoom reference orbit + float32 delta iteration. The reference orbit
+/// runs in 256-bit fixed point from the exact decimal center (refOrbitDeepLref
+/// + refOrbitDeep); the fill kernel builds per-pixel offsets from the fpx
+/// epsilon instead of DF pixel coordinates (see fillColorPalettePerturbDeep).
+/// Returns nil when the configuration is not deep-perturbable or the
+/// reference orbit is invalid; the caller falls back to the plain DF kernel.
+func renderPerturbationDeep(renderer: Renderer, params: Params,
+                            deep: DeepSpec) throws -> [Int32]? {
+    let maxIter = Int(params.maxIter)
+    guard maxIter > 0 else { return nil }
+    let cReFx = try fpxFromDecimal(deep.centerRe)
+    let cImFx = try fpxFromDecimal(deep.centerIm)
+    let epsFx = try fpxFromDecimal(deep.eps)
+
+    // Series-validity guard for the dL = Log(1+u) expansion: |u| <=
+    // sqrt(2)*eps/|c_ref|, so |c_ref| >= 64*eps keeps the truncation error
+    // far below the float32 delta noise floor. fpxToDouble is heuristic-only
+    // here — the GPU math never round-trips through it.
+    let cMag = hypot(fpxToDouble(cReFx), fpxToDouble(cImFx))
+    let epsMag = abs(fpxToDouble(epsFx))
+    guard epsMag > 0, cMag >= 64 * epsMag else {
+        print("deep perturbation: |center| too small relative to epsilon " +
+              "(need |center| >= 64 * epsilon); using double-float")
+        return nil
+    }
+
+    // center buffer: centerRe[0..7], centerIm[8..15], epsRe[16..23]
+    var centerWords = [UInt32](repeating: 0, count: 24)
+    for k in 0..<8 {
+        centerWords[k] = cReFx.limbs[k]
+        centerWords[8 + k] = cImFx.limbs[k]
+        centerWords[16 + k] = epsFx.limbs[k]
+    }
+
+    let orbCount = 2 + 2 * (maxIter + 1)
+    guard let orbBuf = renderer.device.makeBuffer(
+            length: orbCount * MemoryLayout<DFPair>.stride, options: .storageModePrivate),
+          let prrefBuf = renderer.device.makeBuffer(
+            length: (maxIter + 1) * MemoryLayout<Float>.stride, options: .storageModeShared),
+          let lrefBuf = renderer.device.makeBuffer(
+            length: 16 * MemoryLayout<UInt32>.stride, options: .storageModePrivate),
+          let centerBuf = renderer.device.makeBuffer(
+            bytes: &centerWords, length: centerWords.count * MemoryLayout<UInt32>.stride,
+            options: .storageModeShared) else {
+        throw PTError("GPU buffer allocation failed (deep reference orbit)")
+    }
+    var pRef = params
+    pRef.tOffset = 0
+    guard let paramBuf = renderer.device.makeBuffer(
+            bytes: &pRef, length: MemoryLayout<Params>.stride, options: .storageModeShared) else {
+        throw PTError("GPU buffer allocation failed (params)")
+    }
+    try renderer.dispatch(kernel: "refOrbitDeepLref",
+                          buffers: [(orbBuf, 0), (lrefBuf, 1), (centerBuf, 2)],
+                          gridThreads: 1, threadgroup: 1)
+    try renderer.dispatch(kernel: "refOrbitDeep",
+                          buffers: [(orbBuf, 0), (prrefBuf, 1), (paramBuf, 2),
+                                    (centerBuf, 3), (lrefBuf, 4)],
+                          gridThreads: 1, threadgroup: 1)
+    let prref = prrefBuf.contents().assumingMemoryBound(to: Float.self)
+    guard prref[maxIter] == 1.0 else {
+        print("deep perturbation: reference orbit escaped or degenerate; " +
+              "using double-float")
+        return nil
+    }
+
+    var p = params
+    p.centerRe = cReFx
+    p.centerIm = cImFx
+    p.epsRe = epsFx
+    return try renderer.render(params: p, dfKernel: "fillColorPalettePerturbDeep",
+                               fKernel: "fillColorPaletteF", useFloat: false,
+                               chunkProgress: Int(params.n) >= (2 << 20),
+                               extraBuffers: [(orbBuf, 2), (prrefBuf, 3), (centerBuf, 4)])
+}
+
 /// Heuristic: plain float32 is adequate when the pixel step is comfortably
 /// larger than the float32 resolution at the domain's coordinate scale
 /// (adjacent pixel coordinates stay distinct). Empirically validated:
@@ -437,7 +521,8 @@ func floatIsAdequate(_ spec: FrameSpec) -> Bool {
 }
 
 func renderImage(renderer: Renderer, mode: RenderMode, spec: FrameSpec,
-                 precisionMode: PrecisionMode, perturb: Bool = false) throws -> [UInt8] {
+                 precisionMode: PrecisionMode, perturb: Bool = false,
+                 deep: DeepSpec? = nil) throws -> [UInt8] {
     let useFloat = useFloatFor(precisionMode, spec)
 
     var p = Params()
@@ -456,7 +541,10 @@ func renderImage(renderer: Renderer, mode: RenderMode, spec: FrameSpec,
         : ("fillColorConvergenceDF", "fillColorConvergenceF")
 
     let values: [Int32]
-    if perturbActive(perturb, mode: mode, spec: spec, precisionMode: precisionMode),
+    if let deep, mode == .palette,
+       let dv = try renderPerturbationDeep(renderer: renderer, params: p, deep: deep) {
+        values = dv
+    } else if perturbActive(perturb, mode: mode, spec: spec, precisionMode: precisionMode),
        let pv = try renderPerturbation(renderer: renderer, params: p) {
         values = pv
     } else {
@@ -496,7 +584,14 @@ func renderImage(renderer: Renderer, mode: RenderMode, spec: FrameSpec,
 }
 
 func kernelTag(_ spec: FrameSpec, _ precisionMode: PrecisionMode,
-               perturb: Bool = false, mode: RenderMode = .palette) -> String {
+               perturb: Bool = false, mode: RenderMode = .palette,
+               deep: Bool = false) -> String {
+    if deep, mode == .palette {
+        // Deep zoom: fpx reference orbit + offset-based float32 deltas. An
+        // invalid reference or a too-small center falls back to DF at render
+        // time (renderPerturbationDeep prints a note when that happens).
+        return "deep perturbation (fpx reference orbit, float32 deltas)"
+    }
     if perturbActive(perturb, mode: mode, spec: spec, precisionMode: precisionMode) {
         // Planned kernel; an invalid reference orbit falls back to DF at
         // render time (renderPerturbation prints a note when that happens).
@@ -534,11 +629,23 @@ func cmdSingle(o: Options) throws -> Int32 {
     let frame = o.frame ?? 5
     let template = o.out ?? "output/ZoomSpiral%d.png"
 
+    // Deep mode: exact decimal strings for the fpx reference. The domain is
+    // the square c±eps by construction, so the height is the width regardless
+    // of what the Double arithmetic below does to the extents — at eps below
+    // the Double resolution of the center, c±eps collapses onto c there (the
+    // GPU path never sees those coordinates; only the DF fallback would, and
+    // it prints a note when the deep reference is unusable anyway).
+    let deepSpec = o.deep ? DeepSpec(
+        centerRe: o.centerReStr ?? "-0.0805335270615",
+        centerIm: o.centerImStr ?? "0.000000426876074501",
+        eps: o.epsilonStr ?? "0.00000125107482035") : nil
+
     let reStart = cRe - eps, reEnd = cRe + eps
     let imStart = cIm - eps, imEnd = cIm + eps
     guard sharpness > 0, maxIter > 0 else { throw PTError("sharpness and max-iter must be positive") }
-    let height = frameHeight(width: sharpness, reStart: reStart, reEnd: reEnd,
-                             imStart: imStart, imEnd: imEnd)
+    let height = deepSpec != nil ? sharpness
+        : frameHeight(width: sharpness, reStart: reStart, reEnd: reEnd,
+                      imStart: imStart, imEnd: imEnd)
     guard height > 0 else { throw PTError("degenerate domain: image height computed as 0") }
     guard Int64(sharpness) * Int64(height) <= Int64(Int32.max) else {
         throw PTError("image too large (exceeds 2^31-1 pixels)")
@@ -548,12 +655,13 @@ func cmdSingle(o: Options) throws -> Int32 {
                          reStart: reStart, reEnd: reEnd, imStart: imStart, imEnd: imEnd)
     print("width: \(sharpness)")
     print("height: \(height)")
-    print("kernel: \(kernelTag(spec, o.precisionMode, perturb: o.perturb))")
+    print("kernel: \(kernelTag(spec, o.precisionMode, perturb: o.perturb, deep: o.deep))")
 
     let renderer = try Renderer(shaderPath: try resolveShaderPath(explicit: o.shaders))
     let t0 = Date()
     let rgba = try renderImage(renderer: renderer, mode: .palette, spec: spec,
-                               precisionMode: o.precisionMode, perturb: o.perturb)
+                               precisionMode: o.precisionMode, perturb: o.perturb,
+                               deep: deepSpec)
     let dt = Date().timeIntervalSince(t0)
 
     let path = try emitFrame(o: o, template: template, frame: frame,
@@ -1466,6 +1574,14 @@ struct Options {
     var precisionMode: PrecisionMode = .auto
     var shaders: String?
     var perturb = false           // perturbation mode (DF palette path only)
+    var deep = false              // deep-zoom mode: fpx reference orbit +
+                                  // offset-based perturbation (single only)
+    // Raw decimal strings for --center/--epsilon, kept alongside the Doubles:
+    // deep mode parses these with fpxFromDecimal so coordinates reach the GPU
+    // bit-exact (the Double parse rounds to ~16 digits).
+    var centerReStr: String?
+    var centerImStr: String?
+    var epsilonStr: String?
 }
 
 func printUsage() {
@@ -1501,6 +1617,13 @@ func printUsage() {
       --perturb            Perturbation mode: float32 delta iteration against a
                            double-float reference orbit (palette mode, DF path,
                            narrow domains only; falls back to DF otherwise)
+      --deep               Deep-zoom mode (single only): the reference orbit is
+                           iterated in 256-bit fixed point from the exact
+                           decimal --center/--epsilon strings, and pixels are
+                           perturbed by offsets built from the exact epsilon.
+                           Renders the square center±epsilon domain. Implies
+                           perturbation; falls back to DF if the reference
+                           escapes or |center| < 64 * epsilon.
       --shaders PATH       Path to Shaders.metal (default: search next to the binary)
       -h, --help           Show this help
 
@@ -1557,9 +1680,23 @@ func parseOptions() throws -> (String, Options) {
         case "--sharpness": o.sharpness = try parseInt(a)
         case "--max-iter":  o.maxIter = try parseInt(a)
         case "--center":
-            o.centerRe = try parseDouble(a + " <re>")
-            o.centerIm = try parseDouble(a + " <im>")
-        case "--epsilon":   o.epsilon = try parseDouble(a)
+            let reS = try needValue(a + " <re>")
+            let imS = try needValue(a + " <im>")
+            guard let reV = Double(reS) else {
+                throw PTError("--center <re> expects a number, got '\(reS)'")
+            }
+            guard let imV = Double(imS) else {
+                throw PTError("--center <im> expects a number, got '\(imS)'")
+            }
+            o.centerRe = reV; o.centerIm = imV
+            o.centerReStr = reS; o.centerImStr = imS
+        case "--epsilon":
+            let s = try needValue(a)
+            guard let v = Double(s) else {
+                throw PTError("--epsilon expects a number, got '\(s)'")
+            }
+            o.epsilon = v
+            o.epsilonStr = s
         case "--epsilon1":  o.epsilon1 = try parseDouble(a)
         case "--epsilonN":  o.epsilonN = try parseDouble(a)
         case "--domain":
@@ -1579,6 +1716,11 @@ func parseOptions() throws -> (String, Options) {
             o.precisionMode = .fast
         case "--shaders":   o.shaders = try needValue(a)
         case "--perturb":   o.perturb = true
+        case "--deep":
+            guard o.precisionMode != .fast else {
+                throw PTError("--deep and --fast are mutually exclusive")
+            }
+            o.deep = true
         default:
             if a.hasPrefix("-") { throw PTError("unknown option '\(a)' (try --help)") }
             guard command == nil else { throw PTError("unexpected argument '\(a)'") }
@@ -1589,6 +1731,9 @@ func parseOptions() throws -> (String, Options) {
     guard let cmd = command else {
         printUsage()
         throw PTError("no command given")
+    }
+    if o.deep, cmd != "single" {
+        throw PTError("--deep is only supported for the 'single' command")
     }
     switch cmd {
     case "single", "linzoom", "color", "selftest":
