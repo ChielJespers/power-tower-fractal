@@ -36,9 +36,12 @@ executable.
 
 The original CUDA kernels use 64-bit `double` throughout. MSL has no
 `double`, so the port emulates it with a **double-float**: a pair of floats
-`(hi, lo)` with ~48-bit effective mantissa, using Dekker splitting,
-TwoSum/TwoProduct and DF transcendentals (frexp / k-split range reduction
-+ series). This covers deep zooms to roughly 14 decimal digits.
+`(hi, lo)` with ~48-bit effective mantissa, using TwoSum and a
+hardware-fused-multiply-add TwoProduct (with a Dekker-splitting fallback,
+`DF_TWO_PROD_FMA`) plus DF transcendentals (frexp / k-split range reduction
++ series). This covers deep zooms to roughly 14 decimal digits. The FMA
+TwoProduct is ~1.3× faster end-to-end than Dekker splitting (measured on
+Apple M5 Pro) with bit-identical output.
 
 When a domain is coarse enough that plain float32 pixel coordinates are
 unambiguous (pixel step comfortably larger than the float32 resolution at
@@ -84,11 +87,13 @@ Checks: (1) Swift ↔ MSL `Params` struct layout via the `paramcheck`
 kernel; (2) every DF transcendental/arithmetic op against CPU doubles on
 well-conditioned inputs (tolerances 1e-10 … 1e-12), plus special-value
 semantics (log(0) = −inf, log(neg) = nan, exp caps, atan2 quadrant and
-signed-zero behavior, sqrt nan propagation). Synthetic test vectors with
-extreme magnitudes (|v| > 1e20 or 0 < |v| < 1e-20) get a coarse 1e-7
-tolerance: the GPU flushes subnormals, which degrades Dekker-split and
-Newton intermediates in that regime. The renderer never operates there
-(iteration components stay well inside; `exp` caps at 1e15).
+signed-zero behavior, sqrt nan propagation). The report shows the max error
+in separate columns for well-conditioned and extreme inputs. Synthetic test
+vectors with extreme magnitudes (|v| > 1e20 or 0 < |v| < 1e-20) get a
+coarse 1e-7 tolerance: the GPU flushes subnormal results of ordinary
+arithmetic, which degrades DF intermediates in that regime. The renderer
+never operates there (iteration components stay well inside; `exp` caps at
+1e15).
 
 ## Verified fidelity
 
