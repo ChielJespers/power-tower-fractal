@@ -988,6 +988,675 @@ kernel void fillColorPalettePerturb(device int* color [[buffer(0)]],
 }
 
 // ============================================================================
+// fpx: 256-bit fixed-point arithmetic (deep-zoom reference orbit)
+// ============================================================================
+//
+// Two's-complement 256-bit integers with P = 128 fractional bits: the value
+// of fpx x is X / 2^128, where X is the signed integer in x.v (8 x 32-bit
+// limbs, LSB first). Range |x| < 2^127 (~1.7e38), resolution 2^-128 (~2.9e-39).
+//
+// Why fixed-point: deep zoom needs pixel coordinates and a reference orbit
+// accurate far beyond float64 and beyond double-float's ~48 bits. Decimal
+// inputs are parsed exactly on the host into X; every op below is exact
+// integer arithmetic except the final rounding of mul/div (<= 1 ulp each,
+// half-up) and the transcendental series (truncation documented per
+// function). No subnormal-flushing concerns anywhere: integer ops only.
+//
+// The transcendentals mirror the DF ones structurally (same reductions,
+// same caps) so the deep reference orbit behaves like the DF reference
+// wherever the two overlap:
+//   fpx_exp  mirrors df_exp: cap at ln(1e15) -> 1e15, floor at -87 -> 0.
+//   fpx_log  exponent reduction to m in [sqrt(1/2), sqrt(2)), atanh series.
+//   fpx_cis  sign-symmetric 2*pi reduction + quadrant fold + cos/sin series.
+//   fpx_atan reciprocal reduction + tan(pi/8) shift + alternating series.
+//   fpx_atan2 quadrant semantics (fpx has no signed zeros; see fpx_atan2).
+//
+// fpx_to_float / fpx_from_float round to nearest (24-bit significand). They
+// seed fpx_div's Newton iteration and the noisy-regime cis reduction, where
+// float precision is immaterial (the surrounding algorithms recover it).
+//
+// Preconditions (all call sites guarantee):
+//   fpx_div:        b != 0, |b| >= 2^-100 (normal float reciprocal seed),
+//                   and |a/b| <= 2^127.
+//   fpx_from_float: normal float, |d| <= 2^126.
+//   fpx_log:        x > 0.
+//   fpx_cis: exact 2*pi reduction for |x| < 2^64 (the reduction index
+//     k = floor(|x|/2pi) is exact and r = |x| - k*2pi carries error
+//     <= k * 2^-129); huge |x| degrades gracefully (float reduction, clamped
+//     k, deterministic output) like df_cis's noisy regime.
+
+struct fpx { uint v[8]; };
+
+#define FPX_Z fpx{{0u,0u,0u,0u,0u,0u,0u,0u}}
+
+// ==== BEGIN GENERATED fpx constants (metal/gen_fpx.py — do not edit) ====
+#define FPX_ONE      fpx{{0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000001u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_HALF     fpx{{0x00000000u,0x00000000u,0x00000000u,0x80000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_TWO      fpx{{0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000002u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_LN2      fpx{{0x03f2f6afu,0xc9e3b398u,0xd1cf79abu,0xb17217f7u,0x00000000u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_INV_LN2  fpx{{0xd23a7d12u,0x7d0ffda0u,0xb82fe177u,0x71547652u,0x00000001u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_PI       fpx{{0x03707345u,0x13198a2eu,0x85a308d3u,0x243f6a88u,0x00000003u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_PI2      fpx{{0x01b839a2u,0x898cc517u,0x42d18469u,0x921fb544u,0x00000001u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_TWO_PI   fpx{{0x06e0e689u,0x2633145cu,0x0b4611a6u,0x487ed511u,0x00000006u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_INV_2PI  fpx{{0x7d4d3770u,0x7f09d5f4u,0x9391054au,0x28be60dbu,0x00000000u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_2_OVER_PI fpx{{0xf534ddc1u,0xfc2757d1u,0x4e441529u,0xa2f9836eu,0x00000000u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_TAN_PI8  fpx{{0xea957d3eu,0xb2fb1366u,0xf3bcc908u,0x6a09e667u,0x00000000u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_PI8      fpx{{0xc06e0e69u,0x62633145u,0x10b4611au,0x6487ed51u,0x00000000u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_CAP34    fpx{{0xa9766195u,0xec5a3232u,0xff88555eu,0x89ed3ff3u,0x00000022u,0x00000000u,0x00000000u,0x00000000u}}
+#define FPX_EXP_MIN  fpx{{0x00000000u,0x00000000u,0x00000000u,0x00000000u,0xffffffa9u,0xffffffffu,0xffffffffu,0xffffffffu}}
+#define FPX_CAP_1E15 fpx{{0x00000000u,0x00000000u,0x00000000u,0x00000000u,0xa4c68000u,0x00038d7eu,0x00000000u,0x00000000u}}
+#define FPX_POW700   fpx{{0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x000002bcu,0x00000000u,0x00000000u,0x00000000u}}
+
+// Series tables (flat 8-limb rows; load with fpxAt).
+// exp: Horner in r with FPX_INV_EXP[n] = 1/n! (slot 0 = 1/0! = 1 is the
+//      constant term — the series is e^r, not e^r - 1).
+constant uint FPX_INV_EXP[31 * 8] = {
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00000000, 0x00000000,   // 1/0!
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00000000, 0x00000000,   // 1/1!
+    0x00000000, 0x00000000, 0x00000000, 0x80000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/2!
+    0xaaaaaaab, 0xaaaaaaaa, 0xaaaaaaaa, 0x2aaaaaaa, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/3!
+    0xaaaaaaab, 0xaaaaaaaa, 0xaaaaaaaa, 0x0aaaaaaa, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/4!
+    0x22222222, 0x22222222, 0x22222222, 0x02222222, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/5!
+    0xb05b05b0, 0x05b05b05, 0x5b05b05b, 0x005b05b0, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/6!
+    0xd00d00d0, 0x00d00d00, 0x0d00d00d, 0x000d00d0, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/7!
+    0x1a01a01a, 0xa01a01a0, 0x01a01a01, 0x0001a01a, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/8!
+    0x911ca003, 0x671f5583, 0xc74aad8e, 0x00002e3b, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/9!
+    0x5b4fa99a, 0xd71cbbc0, 0x93edde27, 0x0000049f, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/10!
+    0x1f92e0df, 0x138e3f9d, 0x99159fd5, 0x0000006b, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/11!
+    0x6d4c3d68, 0x6c4bdaa2, 0xf76c77fc, 0x00000008, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/12!
+    0x1c198e92, 0x43684be5, 0xb092309d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/13!
+    0x5d6f8a2f, 0x603e4e90, 0x0c9cba54, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/14!
+    0x8ec32b58, 0x399dc0f8, 0x00d73f9f, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/15!
+    0x88ec32b6, 0xf399dc0f, 0x000d73f9, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/16!
+    0x53593029, 0x3b81856a, 0x0000ca96, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/17!
+    0xcbbdd802, 0x3c31dcbe, 0x00000b41, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/18!
+    0x0ab92651, 0xa4da340a, 0x00000097, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/19!
+    0x808941ea, 0x950ae900, 0x00000007, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/20!
+    0x73d5c630, 0x5c6e3bdb, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/21!
+    0x6dfe14a5, 0x04338e5b, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/22!
+    0x262c7034, 0x002ec368, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/23!
+    0x01972f57, 0x0001f2cf, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/24!
+    0xccdd1660, 0x000013f3, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/25!
+    0x742fe352, 0x000000c4, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/26!
+    0x46ac70b7, 0x00000007, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/27!
+    0x42862899, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/28!
+    0x024b3f31, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/29!
+    0x0013932c, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/30!
+};
+
+// cos: Horner with w = r'^2; FPX_INV_COS[k] = (-1)^k/(2k)!  (the sign is
+//      baked in — a positive table would be cosh).
+constant uint FPX_INV_COS[21 * 8] = {
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00000000, 0x00000000,   // (-1)^0/(2*0)!
+    0x00000000, 0x00000000, 0x00000000, 0x80000000, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^1/(2*1)!
+    0xaaaaaaab, 0xaaaaaaaa, 0xaaaaaaaa, 0x0aaaaaaa, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^2/(2*2)!
+    0x4fa4fa50, 0xfa4fa4fa, 0xa4fa4fa4, 0xffa4fa4f, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^3/(2*3)!
+    0x1a01a01a, 0xa01a01a0, 0x01a01a01, 0x0001a01a, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^4/(2*4)!
+    0xa4b05666, 0x28e3443f, 0x6c1221d8, 0xfffffb60, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^5/(2*5)!
+    0x6d4c3d68, 0x6c4bdaa2, 0xf76c77fc, 0x00000008, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^6/(2*6)!
+    0xa29075d1, 0x9fc1b16f, 0xf36345ab, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^7/(2*7)!
+    0x88ec32b6, 0xf399dc0f, 0x000d73f9, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^8/(2*8)!
+    0x344227fe, 0xc3ce2341, 0xfffff4be, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^9/(2*9)!
+    0x808941ea, 0x950ae900, 0x00000007, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^10/(2*10)!
+    0x9201eb5b, 0xfbcc71a4, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^11/(2*11)!
+    0x01972f57, 0x0001f2cf, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^12/(2*12)!
+    0x8bd01cae, 0xffffff3b, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^13/(2*13)!
+    0x42862899, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^14/(2*14)!
+    0xffec6cd4, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^15/(2*15)!
+    0x0000050d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^16/(2*16)!
+    0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^17/(2*17)!
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^18/(2*18)!
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^19/(2*19)!
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^20/(2*20)!
+};
+// sin: FPX_INV_SIN[k] = (-1)^k/(2k+1)!
+constant uint FPX_INV_SIN[21 * 8] = {
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00000000, 0x00000000,   // (-1)^0/(2*0+1)!
+    0x55555555, 0x55555555, 0x55555555, 0xd5555555, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^1/(2*1+1)!
+    0x22222222, 0x22222222, 0x22222222, 0x02222222, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^2/(2*2+1)!
+    0x2ff2ff30, 0xff2ff2ff, 0xf2ff2ff2, 0xfff2ff2f, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^3/(2*3+1)!
+    0x911ca003, 0x671f5583, 0xc74aad8e, 0x00002e3b, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^4/(2*4+1)!
+    0xe06d1f21, 0xec71c062, 0x66ea602a, 0xffffff94, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^5/(2*5+1)!
+    0x1c198e92, 0x43684be5, 0xb092309d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^6/(2*6+1)!
+    0x713cd4a8, 0xc6623f07, 0xff28c060, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^7/(2*7+1)!
+    0x53593029, 0x3b81856a, 0x0000ca96, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^8/(2*8+1)!
+    0xf546d9af, 0x5b25cbf5, 0xffffff68, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^9/(2*9+1)!
+    0x73d5c630, 0x5c6e3bdb, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^10/(2*10+1)!
+    0xd9d38fcc, 0xffd13c97, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^11/(2*11+1)!
+    0xccdd1660, 0x000013f3, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^12/(2*12+1)!
+    0xb9538f49, 0xfffffff8, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^13/(2*13+1)!
+    0x024b3f31, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^14/(2*14+1)!
+    0xffff5e59, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,   // (-1)^15/(2*15+1)!
+    0x00000027, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^16/(2*16+1)!
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^17/(2*17+1)!
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^18/(2*18+1)!
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^19/(2*19+1)!
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // (-1)^20/(2*20+1)!
+};
+// atan: FPX_INV_ATAN[k] = 1/(2k+1); the alternating sign comes from
+//       Horner with (-w), w = q^2.
+constant uint FPX_INV_ATAN[51 * 8] = {
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*0+1)
+    0x55555555, 0x55555555, 0x55555555, 0x55555555, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*1+1)
+    0x33333333, 0x33333333, 0x33333333, 0x33333333, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*2+1)
+    0x24924925, 0x49249249, 0x92492492, 0x24924924, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*3+1)
+    0x1c71c71c, 0xc71c71c7, 0x71c71c71, 0x1c71c71c, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*4+1)
+    0xd1745d17, 0x745d1745, 0x5d1745d1, 0x1745d174, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*5+1)
+    0x13b13b14, 0x3b13b13b, 0xb13b13b1, 0x13b13b13, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*6+1)
+    0x11111111, 0x11111111, 0x11111111, 0x11111111, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*7+1)
+    0x0f0f0f0f, 0x0f0f0f0f, 0x0f0f0f0f, 0x0f0f0f0f, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*8+1)
+    0x5e50d794, 0xe50d7943, 0x50d79435, 0x0d79435e, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*9+1)
+    0x0c30c30c, 0xc30c30c3, 0x30c30c30, 0x0c30c30c, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*10+1)
+    0x21642c86, 0x42c8590b, 0x8590b216, 0x0b21642c, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*11+1)
+    0x70a3d70a, 0xa3d70a3d, 0xd70a3d70, 0x0a3d70a3, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*12+1)
+    0x5ed097b4, 0xed097b42, 0xd097b425, 0x097b425e, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*13+1)
+    0x3dcb08d4, 0xd3dcb08d, 0x8d3dcb08, 0x08d3dcb0, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*14+1)
+    0x10842108, 0x84210842, 0x21084210, 0x08421084, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*15+1)
+    0xf07c1f08, 0x7c1f07c1, 0x1f07c1f0, 0x07c1f07c, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*16+1)
+    0x07507507, 0x75075075, 0x50750750, 0x07507507, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*17+1)
+    0x45306eb4, 0x5306eb3e, 0x306eb3e4, 0x06eb3e45, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*18+1)
+    0x06906907, 0x69069069, 0x90690690, 0x06906906, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*19+1)
+    0x7063e706, 0x63e7063e, 0xe7063e70, 0x063e7063, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*20+1)
+    0x417d05f4, 0xf417d05f, 0x5f417d05, 0x05f417d0, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*21+1)
+    0x05b05b06, 0x5b05b05b, 0xb05b05b0, 0x05b05b05, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*22+1)
+    0x572620ae, 0x882b9310, 0xe4c415c9, 0x0572620a, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*23+1)
+    0x97829cbc, 0x0a72f053, 0xcbc14e5e, 0x05397829, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*24+1)
+    0x05050505, 0x05050505, 0x05050505, 0x05050505, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*25+1)
+    0xe304d487, 0x4873ecad, 0xcade304d, 0x04d4873e, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*26+1)
+    0x904a7905, 0x4a7904a7, 0x7904a790, 0x04a7904a, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*27+1)
+    0x1f7047dc, 0xf7047dc1, 0x7047dc11, 0x047dc11f, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*28+1)
+    0x5270d045, 0x15b1e5f7, 0xdd49c341, 0x0456c797, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*29+1)
+    0xf368eb04, 0x4325c53e, 0xef368eb0, 0x04325c53, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*30+1)
+    0x04104104, 0x41041041, 0x10410410, 0x04104104, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*31+1)
+    0x03f03f04, 0x3f03f03f, 0xf03f03f0, 0x03f03f03, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*32+1)
+    0x5f85bb39, 0x40f4898d, 0x7e16ece5, 0x03d22635, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*33+1)
+    0xb5cc0ed7, 0xc0ed7303, 0xd7303b5c, 0x03b5cc0e, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*34+1)
+    0x4481cd85, 0x240e6c2b, 0x2073615a, 0x039b0ad1, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*35+1)
+    0xe070381c, 0x070381c0, 0x70381c0e, 0x0381c0e0, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*36+1)
+    0xd0369d03, 0x369d0369, 0x9d0369d0, 0x0369d036, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*37+1)
+    0xd4c77b03, 0x3531dec0, 0x0d4c77b0, 0x03531dec, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*38+1)
+    0x474a881a, 0xa5440cf6, 0xa2067b23, 0x033d91d2, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*39+1)
+    0x74f03291, 0xa4587e6b, 0x9add3c0c, 0x0329161f, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*40+1)
+    0x65c87b60, 0x6f0940c5, 0xed7e7534, 0x03159721, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*41+1)
+    0x03030303, 0x03030303, 0x03030303, 0x03030303, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*42+1)
+    0x149902f1, 0xf149902f, 0x2f149902, 0x02f14990, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*43+1)
+    0xe05c0b81, 0xc0b81702, 0x81702e05, 0x02e05c0b, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*44+1)
+    0x02d02d03, 0x2d02d02d, 0xd02d02d0, 0x02d02d02, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*45+1)
+    0xb02c0b03, 0x2c0b02c0, 0x0b02c0b0, 0x02c0b02c, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*46+1)
+    0x46102b1e, 0x6102b1da, 0x102b1da4, 0x02b1da46, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*47+1)
+    0x02a3a0fd, 0xa0fd5c5f, 0x5c5f02a3, 0x02a3a0fd, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*48+1)
+    0xa57eb503, 0x295fad40, 0x0a57eb50, 0x0295fad4, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*49+1)
+    0x30288df1, 0xc83cd4e9, 0xac5b3f5d, 0x0288df0c, 0x00000000, 0x00000000, 0x00000000, 0x00000000,   // 1/(2*50+1)
+};
+// ==== END GENERATED fpx constants ====
+
+// ---- load helper for the flat generated tables ---------------------------
+inline fpx fpxAt(constant uint* tbl, int i) {
+    fpx r;
+    for (int k = 0; k < 8; k++) r.v[k] = tbl[i * 8 + k];
+    return r;
+}
+
+// ---- basic arithmetic (exact) ---------------------------------------------
+
+fpx fpx_add(fpx a, fpx b) {
+    fpx r = FPX_Z;
+    uint carry = 0;
+    for (int i = 0; i < 8; i++) {
+        uint s = a.v[i] + carry;
+        uint c1 = (s < a.v[i]) ? 1u : 0u;
+        uint t = s + b.v[i];
+        uint c2 = (t < s) ? 1u : 0u;
+        r.v[i] = t;
+        carry = c1 + c2;
+    }
+    return r;
+}
+
+fpx fpx_sub(fpx a, fpx b) {
+    fpx r = FPX_Z;
+    uint borrow = 0;
+    for (int i = 0; i < 8; i++) {
+        uint d = a.v[i] - b.v[i];
+        uint b1 = (a.v[i] < b.v[i]) ? 1u : 0u;
+        uint e = d - borrow;
+        uint b2 = (d < borrow) ? 1u : 0u;
+        r.v[i] = e;
+        borrow = b1 + b2;
+    }
+    return r;
+}
+
+fpx fpx_neg(fpx a) {
+    fpx r = FPX_Z;
+    uint carry = 1;
+    for (int i = 0; i < 8; i++) {
+        uint t = ~a.v[i];
+        uint s = t + carry;
+        carry = (s < t) ? 1u : 0u;
+        r.v[i] = s;
+    }
+    return r;
+}
+
+inline bool fpx_is_neg(fpx a) { return (a.v[7] & 0x80000000u) != 0; }
+
+inline int fpx_sign(fpx a) {
+    bool z = true;
+    for (int i = 0; i < 8; i++) if (a.v[i] != 0u) { z = false; break; }
+    if (z) return 0;
+    return fpx_is_neg(a) ? -1 : 1;
+}
+
+inline bool fpx_is_zero(fpx a) { return fpx_sign(a) == 0; }
+
+inline fpx fpx_abs(fpx a) { return fpx_is_neg(a) ? fpx_neg(a) : a; }
+
+// unsigned magnitude comparison (operands must be non-negative)
+int fpx_cmp_mag(fpx a, fpx b) {
+    for (int i = 7; i >= 0; i--) {
+        if (a.v[i] != b.v[i]) return (a.v[i] > b.v[i]) ? 1 : -1;
+    }
+    return 0;
+}
+
+int fpx_cmp(fpx a, fpx b) {
+    int sa = fpx_sign(a), sb = fpx_sign(b);
+    if (sa != sb) return (sa < sb) ? -1 : 1;
+    if (sa == 0) return 0;
+    int c = fpx_cmp_mag(fpx_abs(a), fpx_abs(b));
+    return (sa < 0) ? -c : c;
+}
+
+bool fpx_gt(fpx a, fpx b) { return fpx_cmp(a, b) > 0; }
+bool fpx_lt(fpx a, fpx b) { return fpx_cmp(a, b) < 0; }
+bool fpx_eq(fpx a, fpx b) { return fpx_cmp(a, b) == 0; }
+
+// multiply: round(a*b / 2^128), half-up on the magnitude (ties away from
+// zero — matches the generator's nint). The 512-bit schoolbook product is
+// only correct inside the retained window for NON-NEGATIVE operands (the
+// two's-complement high bits are not sign-extension), so multiply the
+// magnitudes and apply the sign afterwards. Full 512-bit product (exact);
+// the fpx result is product bits [128, 384) — limbs p[4..11] — rounded on
+// product bit 127 (bit 31 of p[3]). <= 0.5 ulp error.
+fpx fpx_mul_mag(fpx a, fpx b) {           // a, b >= 0
+    uint p[16] = {0};
+    for (int i = 0; i < 8; i++) {
+        uint carry = 0;
+        for (int j = 0; j < 8; j++) {
+            unsigned long t = (unsigned long)a.v[i] * b.v[j] + p[i + j] + carry;
+            p[i + j] = uint(t);
+            carry = uint(t >> 32);
+        }
+        int k = i + 8;
+        while (carry != 0u && k < 16) {
+            unsigned long t = (unsigned long)p[k] + carry;
+            p[k] = uint(t);
+            carry = uint(t >> 32);
+            k++;
+        }
+    }
+    fpx r = FPX_Z;
+    uint carry = ((p[3] & 0x80000000u) != 0u) ? 1u : 0u;   // round bit: product bit 127
+    for (int i = 0; i < 8; i++) {
+        uint s = p[4 + i] + carry;
+        carry = (s < p[4 + i]) ? 1u : 0u;
+        r.v[i] = s;
+    }
+    return r;   // carry out of the top limb: overflow (guarded by callers)
+}
+
+fpx fpx_mul(fpx a, fpx b) {
+    fpx m = fpx_mul_mag(fpx_abs(a), fpx_abs(b));
+    return (fpx_is_neg(a) != fpx_is_neg(b)) ? fpx_neg(m) : m;
+}
+
+// left shift by k bits (0 <= k <= 255); bits shifted out are lost
+fpx fpx_shl(fpx a, int k) {
+    fpx r = FPX_Z;
+    if (k <= 0) return a;
+    if (k >= 256) return r;
+    int li = k >> 5, bi = k & 31;
+    for (int i = 0; i < 8; i++) {
+        int j = i - li;
+        if (j >= 0 && j < 8) {
+            uint val = a.v[j] << bi;
+            if (bi != 0 && j - 1 >= 0) val |= a.v[j - 1] >> (32 - bi);
+            r.v[i] = val;
+        }
+    }
+    return r;
+}
+
+// arithmetic right shift by k bits (0 <= k <= 255), sign-filling
+fpx fpx_shr(fpx a, int k) {
+    fpx r = FPX_Z;
+    if (k <= 0) return a;
+    uint fill = fpx_is_neg(a) ? 0xFFFFFFFFu : 0u;
+    if (k >= 256) {
+        for (int i = 0; i < 8; i++) r.v[i] = fill;
+        return r;
+    }
+    int li = k >> 5, bi = k & 31;
+    for (int i = 0; i < 8; i++) {
+        int j = i + li;
+        if (j >= 8) { r.v[i] = fill; continue; }
+        uint val = a.v[j] >> bi;
+        if (bi != 0) {
+            if (j + 1 < 8) val |= a.v[j + 1] << (32 - bi);
+            else          val |= fill << (32 - bi);
+        }
+        r.v[i] = val;
+    }
+    return r;
+}
+
+// real-integer -> fpx: the value n is stored as n * 2^128, i.e. n lives in
+// the integer-part limbs (v[4], v[5]); |n| < 2^63 so it never reaches v[6].
+fpx fpx_from_int64(long n) {
+    bool neg = n < 0;
+    unsigned long m = neg ? (unsigned long)(-(n + 1)) + 1u : (unsigned long)n;
+    fpx r = FPX_Z;
+    r.v[4] = uint(m);
+    r.v[5] = uint(m >> 32);
+    return neg ? fpx_neg(r) : r;
+}
+
+// right shift with round-half-up (1 <= s <= 127). Used only on non-negative
+// values in this file (log reduction, exp scaling), where it is exact
+// rounding of the discarded bits. h = raw integer 2^(s-1) (the half-ulp of a
+// >> s), built directly so it does not depend on fpx_from_int64's scaling.
+fpx fpx_shr_round(fpx a, int s) {
+    fpx h = FPX_Z;
+    int li = (s - 1) >> 5, bi = (s - 1) & 31;     // 0 <= s-1 <= 126
+    h.v[li] = 1u << bi;
+    return fpx_shr(fpx_add(a, h), s);
+}
+
+// fpx -> float, round to nearest (24-bit significand). MSL has no double;
+// float is all the Newton seed / noisy-regime reductions need.
+float fpx_to_float(fpx a) {
+    bool neg = fpx_is_neg(a);
+    fpx m = neg ? fpx_neg(a) : a;
+    int t = -1;                                  // index of top set bit
+    for (int i = 7; i >= 0; i--) {
+        if (m.v[i] != 0u) { t = i * 32 + (31 - clz(m.v[i])); break; }
+    }
+    if (t < 0) return 0.0f;
+    int l = t - 23;
+    if (l < 0) l = 0;                            // gather bits [l, t] (<= 24)
+    unsigned long mant = 0;
+    // high limb first: mant = (mant << nb) | part must land the top window
+    // bits (near t) in the high positions, so iterate i descending.
+    for (int i = 7; i >= 0; i--) {
+        int lo = i * 32, hi = lo + 32;
+        if (hi > l && lo <= t) {
+            int a0 = max(lo, l) - lo;
+            int a1 = min(hi, t + 1) - lo;
+            int nb = a1 - a0;
+            uint part = (m.v[i] >> a0) &
+                ((nb == 32) ? 0xFFFFFFFFu : ((1u << nb) - 1u));
+            mant = (mant << nb) | (unsigned long)part;
+        }
+    }
+    // A ~ mant * 2^l, value = A / 2^128 ~ mant * 2^(l - 128)
+    float d = ldexp(float(mant), l - 128);
+    return neg ? -d : d;
+}
+
+// exact float -> fpx for normal floats with |d| <= 2^126 (round to nearest,
+// half-up). Denormals / inf / nan map to zero (never used).
+fpx fpx_from_float(float d) {
+    unsigned int bits = as_type<uint>(d);
+    uint sign = bits >> 31;
+    int ex = int((bits >> 23) & 0xFFu);
+    uint mant = bits & 0x7FFFFFu;
+    if (ex == 0 || ex == 0xFF) return FPX_Z;
+    unsigned long m = (1UL << 23) | mant;            // 24-bit significand
+    int sh = ex - 22;                            // value*2^128 = m * 2^sh
+    fpx r = FPX_Z;
+    if (sh >= 0) {
+        for (int i = 0; i < 8; i++) {
+            int lo = i * 32 - sh;                // window into m: [lo, lo+32)
+            int hi = lo + 32;
+            if (hi > 0 && lo < 24) {
+                int l = (lo > 0) ? lo : 0;
+                int h = (hi < 24) ? hi : 24;
+                unsigned long part = (m >> l) & ((1UL << (h - l)) - 1UL);
+                uint shift = (lo < 0) ? uint(-lo) : 0u;
+                r.v[i] = uint(part << shift);
+            }
+        }
+    } else {
+        int k = -sh;
+        if (k < 63) {                            // m < 2^24: k >= 63 -> zero
+            unsigned long q = m >> k;
+            unsigned long rem = m & ((1UL << k) - 1UL);
+            if ((rem << 1) >= (1UL << k)) q += 1;
+            r.v[0] = uint(q);
+            r.v[1] = uint(q >> 32);
+        }
+    }
+    if (sign != 0u) r = fpx_neg(r);
+    return r;
+}
+
+// divide: a / b, round to nearest. Newton reciprocal from a 24-bit float
+// seed — the relative error squares per step (2^-24 -> 2^-48 -> 2^-96), but
+// the fpx roundings of the iteration floor y at ~2^-129 ABSOLUTE, so
+// q = a*y carries |a|*2^-129 of error — unbounded for large |a|. The
+// residual correction q += r*y (r = a - b*q) cancels it: r*y = r/b recovers
+// the true quotient correction regardless of magnitude. A final remainder
+// check against |b|/2 pins the last ulp to nearest.
+fpx fpx_div(fpx a, fpx b) {
+    int sa = fpx_sign(a), sb = fpx_sign(b);
+    if (sa == 0 || sb == 0) return FPX_Z;        // guarded by callers
+    fpx ma = fpx_abs(a), mb = fpx_abs(b);
+    float db = fpx_to_float(mb);
+    fpx y = fpx_from_float(1.0f / db);
+    for (int it = 0; it < 3; it++) {             // y <- y * (2 - mb*y)
+        fpx t = fpx_sub(FPX_TWO, fpx_mul(mb, y));
+        y = fpx_mul(y, t);
+    }
+    fpx q = fpx_mul(ma, y);
+    fpx r = fpx_sub(ma, fpx_mul(mb, q));         // |r| <= ~|b|
+    q = fpx_add(q, fpx_mul(r, y));               // residual correction
+    r = fpx_sub(ma, fpx_mul(mb, q));             // |r| <= ~|b|/2 + noise
+    fpx halfb = fpx_shr(mb, 1);                  // mb >= 0: arithmetic == logical
+    if (fpx_cmp_mag(fpx_abs(r), halfb) > 0) {
+        q = (fpx_sign(r) > 0) ? fpx_add(q, FPX_ONE) : fpx_sub(q, FPX_ONE);
+    }
+    return ((sa > 0) == (sb > 0)) ? q : fpx_neg(q);
+}
+
+// ---- transcendentals (mirror the DF structure; see section header) --------
+
+// exp(x): mirrors df_exp — cap at ln(1e15) -> 1e15, floor at -87 -> 0.
+// k = floor(x/ln2): the fpx product x*FPX_INV_LN2 carries <= 2^-124 absolute
+// error under the cap, so the floor — the arithmetic right shift by 128 — is
+// exact (test inputs stay far from integer ties; the generator asserts it).
+// r = x - k*ln2 in [0, ln2); e^r by a 30-term Horner series with 1/n!
+// coefficients (truncation <= ln2^31/31! ~ 2^-147; roundings accumulate
+// geometrically, ~3 ulp of p since r < 1); 2^k by an exact k-bit left shift
+// (k <= 49 under the cap) or a rounding right shift (k >= -126 under the
+// floor). The cap/floor bound k to [-126, 49], so no k clamp is needed.
+fpx fpx_exp(fpx x) {
+    if (fpx_gt(x, FPX_CAP34)) return FPX_CAP_1E15;
+    if (fpx_lt(x, FPX_EXP_MIN)) return FPX_Z;
+    fpx q = fpx_mul(x, FPX_INV_LN2);
+    fpx kf = fpx_shr(q, 128);                    // floor(q), |k| <= 126: one limb
+    long k = fpx_is_neg(kf) ? -((long)((~kf.v[0]) + 1u)) : (long)kf.v[0];
+    fpx r = fpx_sub(x, fpx_mul(fpx_from_int64(k), FPX_LN2));
+    fpx p = fpxAt(FPX_INV_EXP, 29);
+    for (int n = 28; n >= 0; n--) {
+        p = fpx_add(fpx_mul(p, r), fpxAt(FPX_INV_EXP, n));
+    }
+    if (k >= 0) return fpx_shl(p, int(k));
+    return fpx_shr_round(p, int(-k));
+}
+
+// log(x), x > 0: exponent reduction m = x * 2^-e in [1, 2) (exact scaling),
+// sqrt(2) test by squaring (m >= sqrt(2) <=> m^2 >= 2, halving m and bumping
+// e), then ln(m) = 2*atanh(u) with u = (m-1)/(m+1), |u| <= 0.1716: 30-term
+// Horner series (truncation <= 2u*w^30/61 ~ 2^-159), plus e*ln2.
+fpx fpx_log(fpx x) {
+    int t = -1;                                  // top set bit of x
+    for (int i = 7; i >= 0; i--) {
+        if (x.v[i] != 0u) { t = i * 32 + (31 - clz(x.v[i])); break; }
+    }
+    // t >= 0 for x > 0 (precondition)
+    fpx m;
+    int e;
+    if (t <= 128) { m = fpx_shl(x, 128 - t); e = t - 128; }
+    else          { m = fpx_shr_round(x, t - 128); e = t - 128; }
+    fpx m2 = fpx_mul(m, m);
+    if (fpx_cmp(m2, FPX_TWO) >= 0) { m = fpx_shr_round(m, 1); e += 1; }
+    fpx u = fpx_div(fpx_sub(m, FPX_ONE), fpx_add(m, FPX_ONE));
+    fpx w = fpx_mul(u, u);
+    fpx p = fpxAt(FPX_INV_ATAN, 29);
+    for (int n = 28; n >= 0; n--) {
+        p = fpx_add(fpx_mul(p, w), fpxAt(FPX_INV_ATAN, n));
+    }
+    fpx result = fpx_mul(fpx_mul(FPX_TWO, u), p);
+    return fpx_add(result, fpx_mul(fpx_from_int64(e), FPX_LN2));
+}
+
+// atan(q): reciprocal reduction for |q| > 1 (atan q = sign(q)*pi/2 -
+// atan(1/q)), then at most one tan(pi/8) shift:
+//   atan(q) = pi/8 + atan((q - tan8)/(1 + q*tan8))   maps (tan8, 1] to (0, tan8]
+// then the alternating 51-term series atan(q) = q * sum (-w)^k/(2k+1) with
+// w = q^2 <= tan(pi/8)^2 = 0.1716 (truncation <= w^51/103 ~ 2^-134).
+fpx fpx_atan(fpx q) {
+    int sq = fpx_sign(q);
+    if (sq == 0) return FPX_Z;
+    fpx aq = fpx_abs(q);
+    fpx off = FPX_Z;
+    bool recip = false;
+    if (fpx_cmp(aq, FPX_ONE) > 0) {
+        recip = true;
+        off = FPX_PI2;
+        aq = fpx_div(FPX_ONE, aq);
+    }
+    if (fpx_cmp(aq, FPX_TAN_PI8) > 0) {
+        off = fpx_add(off, FPX_PI8);
+        aq = fpx_div(fpx_sub(aq, FPX_TAN_PI8),
+                     fpx_add(FPX_ONE, fpx_mul(aq, FPX_TAN_PI8)));
+    }
+    fpx w = fpx_mul(aq, aq);
+    fpx nw = fpx_neg(w);
+    fpx p = fpxAt(FPX_INV_ATAN, 50);
+    for (int n = 49; n >= 0; n--) {
+        p = fpx_add(fpx_mul(p, nw), fpxAt(FPX_INV_ATAN, n));
+    }
+    fpx a = fpx_mul(aq, p);
+    fpx r = recip ? fpx_sub(off, a) : fpx_add(a, off);
+    return (sq < 0) ? fpx_neg(r) : r;
+}
+
+// atan2(y, x), quadrant semantics. fpx has no signed zeros: atan2(0, x<0)
+// returns +pi for y >= 0 and -pi for y < 0 (C99 distinguishes via the sign
+// of zero; the renderer never feeds an exact zero there — the reference and
+// pixel orbits stay away from the negative real axis by construction of the
+// test views). atan2(0, 0) = 0.
+fpx fpx_atan2(fpx y, fpx x) {
+    int sx = fpx_sign(x), sy = fpx_sign(y);
+    if (sx == 0) {
+        if (sy == 0) return FPX_Z;
+        return (sy > 0) ? FPX_PI2 : fpx_neg(FPX_PI2);
+    }
+    fpx a = fpx_atan(fpx_div(y, x));
+    if (sx > 0) return a;
+    fpx piOff = (sy >= 0) ? FPX_PI : fpx_neg(FPX_PI);
+    if (sy == 0) return piOff;
+    return fpx_add(a, piOff);
+}
+
+struct fpxcis { fpx c; fpx s; };
+
+// (cos x, sin x). Reduction: k = floor(|x| * FPX_INV_2PI). For |x| < 2^64
+// the product carries < 2^-65 absolute error, so k is exact unless |x|/2pi
+// sits within 2^-65 of an integer — and an off-by-one k is harmless: r shifts
+// by 2pi and the quadrant index n shifts by 4, leaving rp and the m4
+// transform unchanged. r = |x| - k*2pi lies in [0, 2pi] with error
+// <= k * 2^-129 (FPX_TWO_PI rounding). Quadrant fold n = round(r*2/pi) in
+// {0..4}, rp = r - n*pi/2 in [-pi/4, pi/4], then 17-term cos/sin Horner
+// series in w = rp^2 (w <= 0.617: truncation <= w^17/34! ~ 2^-137 for cos,
+// ~ 2^-143 for sin), m4 = n mod 4 quadrant transform, and the odd symmetry
+// s(-x) = -s(x) for negative x. For |x| >= 2^64 the reduction falls back to
+// float (k clamped, rp clamped to +-pi/8 so the series stays bounded):
+// deterministic noise, like df_cis's noisy regime.
+fpxcis fpx_cis(fpx x) {
+    bool neg = fpx_is_neg(x);
+    fpx a = neg ? fpx_neg(x) : x;
+    bool small = (a.v[6] | a.v[7]) == 0u;   // real |x| < 2^64 <=> int < 2^192
+    fpx q = fpx_mul(a, FPX_INV_2PI);
+    long k;
+    if (small) {
+        fpx kf = fpx_shr(q, 128);                // exact floor; k < 2^62
+        unsigned long ku = (unsigned long)kf.v[0] | ((unsigned long)kf.v[1] << 32);
+        k = (long)ku;
+    } else {
+        k = (long)floor(fpx_to_float(q) + 0.5f); // float reduction (noisy regime)
+        if (k > ((long)1 << 40)) k = ((long)1 << 40);
+        if (k < -((long)1 << 40)) k = -((long)1 << 40);
+    }
+    fpx r = fpx_sub(a, fpx_mul(fpx_from_int64(k), FPX_TWO_PI));
+    fpx q2 = fpx_mul(r, FPX_2_OVER_PI);
+    long n = (long)floor(fpx_to_float(q2) + 0.5f);      // {0..4} exact path
+    fpx rp = fpx_sub(r, fpx_mul(fpx_from_int64(n), FPX_PI2));
+    if (!small && fpx_cmp_mag(fpx_abs(rp), FPX_PI8) > 0) {
+        rp = fpx_is_neg(rp) ? FPX_PI8 : fpx_neg(FPX_PI8);   // noisy-path series guard
+    }
+    fpx w = fpx_mul(rp, rp);
+    fpx pc = fpxAt(FPX_INV_COS, 16);
+    for (int i = 15; i >= 0; i--) {
+        pc = fpx_add(fpx_mul(pc, w), fpxAt(FPX_INV_COS, i));
+    }
+    fpx ps = fpxAt(FPX_INV_SIN, 16);
+    for (int i = 15; i >= 0; i--) {
+        ps = fpx_add(fpx_mul(ps, w), fpxAt(FPX_INV_SIN, i));
+    }
+    fpx sv = fpx_mul(rp, ps);
+    fpx c, s;
+    int m4 = ((n % 4) + 4) % 4;
+    if (m4 == 1)      { c = fpx_neg(sv); s = pc; }
+    else if (m4 == 2) { c = fpx_neg(pc); s = fpx_neg(sv); }
+    else if (m4 == 3) { c = sv;          s = fpx_neg(pc); }
+    else              { c = pc;          s = sv; }
+    if (neg) s = fpx_neg(s);
+    return fpxcis{c, s};
+}
+
+// ============================================================================
+// fpx self-test: evaluate each vector at its op (buffer 3), write the 8
+// result limbs back. Op encoding matches metal/gen_fpx.py: 0 add, 1 sub,
+// 2 mul, 3 div, 4 exp, 5 log, 6 atan2(y,x), 7 cis_c, 8 cis_s. One thread
+// per vector. The host compares against mpmath ground truth (computed from
+// the fpx-rounded operands) within a per-op ulp budget.
+// ============================================================================
+
+kernel void selftestFpx(device uint* out [[buffer(0)]],
+                        constant uint* xs [[buffer(1)]],
+                        constant uint* ys [[buffer(2)]],
+                        constant int* ops [[buffer(3)]],
+                        uint id [[thread_position_in_grid]]) {
+    fpx x, y;
+    for (int k = 0; k < 8; k++) { x.v[k] = xs[id * 8 + k]; y.v[k] = ys[id * 8 + k]; }
+    fpx r;
+    int fn = ops[id];
+    if (fn == 0)      r = fpx_add(x, y);
+    else if (fn == 1) r = fpx_sub(x, y);
+    else if (fn == 2) r = fpx_mul(x, y);
+    else if (fn == 3) r = fpx_div(x, y);
+    else if (fn == 4) r = fpx_exp(x);
+    else if (fn == 5) r = fpx_log(x);
+    else if (fn == 6) r = fpx_atan2(x, y);   // buffer1 holds y, buffer2 holds x (gen emits atan2(y,x) as a=y,b=x)
+    else if (fn == 7) r = fpx_cis(x).c;
+    else              r = fpx_cis(x).s;
+    for (int k = 0; k < 8; k++) out[id * 8 + k] = r.v[k];
+}
+
+// ============================================================================
 // Convergence mode (color.cu): output = color code.
 //   0 black (converged)  1 white  2 maroon  3 olive  4 red  5 green
 //   6 blue  7 yellow  8 purple  9 orange

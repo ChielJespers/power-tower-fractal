@@ -4,8 +4,8 @@
 SWIFTCC ?= swiftc
 SWIFTFLAGS ?= -O
 
-powertower-metal: main.swift
-	$(SWIFTCC) $(SWIFTFLAGS) -o powertower-metal main.swift \
+powertower-metal: main.swift fpx_vectors.swift
+	$(SWIFTCC) $(SWIFTFLAGS) -o powertower-metal main.swift fpx_vectors.swift \
 		-framework Metal -framework CoreGraphics -framework ImageIO
 
 .PHONY: clean
