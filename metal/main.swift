@@ -49,6 +49,30 @@ struct DFPair {
     }
 }
 
+/// 8 x UInt32 fixed-point limbs, LSB first — mirrors MSL `uint[8]` (32 bytes,
+/// 4-byte aligned). The deep-zoom fpx format: value = integer / 2^128,
+/// two's complement over 256 bits.
+struct FpxLimbs {
+    var l0: UInt32 = 0
+    var l1: UInt32 = 0
+    var l2: UInt32 = 0
+    var l3: UInt32 = 0
+    var l4: UInt32 = 0
+    var l5: UInt32 = 0
+    var l6: UInt32 = 0
+    var l7: UInt32 = 0
+
+    init() {}
+
+    init(_ limbs: [UInt32]) {
+        precondition(limbs.count == 8, "FpxLimbs needs exactly 8 limbs")
+        (l0, l1, l2, l3, l4, l5, l6, l7) =
+            (limbs[0], limbs[1], limbs[2], limbs[3], limbs[4], limbs[5], limbs[6], limbs[7])
+    }
+
+    var limbs: [UInt32] { [l0, l1, l2, l3, l4, l5, l6, l7] }
+}
+
 // Mirrors `struct Params` in Shaders.metal — field order and types must match
 // exactly (verified at runtime by `selftest` via the paramcheck kernel).
 struct Params {
@@ -62,6 +86,9 @@ struct Params {
     var W: Int32 = 0
     var maxIter: Int32 = 0
     var tOffset: Int32 = 0
+    var centerRe = FpxLimbs()
+    var centerIm = FpxLimbs()
+    var epsRe = FpxLimbs()
 }
 
 // ----------------------------------------------------------------------------
@@ -628,6 +655,232 @@ func cmdColor(o: Options) throws -> Int32 {
 }
 
 // ----------------------------------------------------------------------------
+// Exact decimal -> fpx parsing (deep zoom)
+// ----------------------------------------------------------------------------
+
+/// Minimal little-endian bignum ([UInt64] limbs), non-negative, for exact
+/// decimal parsing. Only the ops fpxFromDecimal needs.
+struct Bignum {
+    var w: [UInt64] = [0]
+
+    init() {}
+
+    var isZero: Bool { w.count == 1 && w[0] == 0 }
+
+    /// w = w * m + d (m, d small; the carry stays below 2^64)
+    mutating func mulAdd(_ m: UInt64, _ d: UInt64) {
+        var carry = d
+        for i in 0..<w.count {
+            // multipliedFullWidth returns (high, low) — note the order!
+            let (hi, lo) = w[i].multipliedFullWidth(by: m)
+            let (s, o) = lo.addingReportingOverflow(carry)
+            w[i] = s
+            carry = hi + (o ? 1 : 0)
+        }
+        if carry != 0 { w.append(carry) }
+    }
+
+    static func pow10(_ k: Int) -> Bignum {
+        var r = Bignum()
+        r.w = [1]
+        for _ in 0..<k { r.mulAdd(10, 0) }
+        return r
+    }
+
+    mutating func shl(_ bits: Int) {
+        guard bits > 0, !isZero else { return }
+        let lw = bits >> 6, bw = bits & 63
+        var out = [UInt64](repeating: 0, count: w.count + lw + 1)
+        if bw == 0 {
+            for i in 0..<w.count { out[i + lw] = w[i] }
+        } else {
+            var carry: UInt64 = 0
+            for i in 0..<w.count {
+                out[i + lw] = (w[i] << bw) | carry
+                carry = w[i] >> (64 - bw)
+            }
+            out[w.count + lw] = carry
+        }
+        while out.count > 1 && out.last == 0 { out.removeLast() }
+        w = out
+    }
+
+    /// Position of the top set bit plus one (0 for zero).
+    var bitLength: Int {
+        guard let top = w.last, top != 0 else { return 0 }
+        return (w.count - 1) * 64 + (64 - top.leadingZeroBitCount)
+    }
+
+    func cmp(_ o: Bignum) -> Int {
+        var a = w, b = o.w
+        while a.count > 1 && a.last == 0 { a.removeLast() }
+        while b.count > 1 && b.last == 0 { b.removeLast() }
+        if a.count != b.count { return a.count < b.count ? -1 : 1 }
+        for i in stride(from: a.count - 1, through: 0, by: -1) {
+            if a[i] != b[i] { return a[i] < b[i] ? -1 : 1 }
+        }
+        return 0
+    }
+
+    /// self -= o (requires self >= o)
+    mutating func sub(_ o: Bignum) {
+        if w.count < o.w.count {
+            w.append(contentsOf: [UInt64](repeating: 0, count: o.w.count - w.count))
+        }
+        var borrow: UInt64 = 0
+        for i in 0..<w.count {
+            let b = i < o.w.count ? o.w[i] : 0
+            let (d1, o1) = w[i].subtractingReportingOverflow(b)
+            let (d2, o2) = d1.subtractingReportingOverflow(borrow)
+            w[i] = d2
+            borrow = (o1 || o2) ? 1 : 0
+        }
+        while w.count > 1 && w.last == 0 { w.removeLast() }
+    }
+
+    mutating func addOne() {
+        var i = 0, carry: UInt64 = 1
+        while carry != 0 {
+            if i == w.count { w.append(0) }
+            let (s, o) = w[i].addingReportingOverflow(carry)
+            w[i] = s
+            carry = o ? 1 : 0
+            i += 1
+        }
+    }
+
+    /// round(self / o), half-up on the remainder (o > 0). Bitwise long
+    /// division: one quotient bit per pass, remainder kept < o.
+    static func divRound(_ n: Bignum, _ d: Bignum) -> Bignum {
+        precondition(!d.isZero)
+        let nb = n.bitLength
+        var q = Bignum()
+        q.w = [UInt64](repeating: 0, count: (nb >> 6) + 1)
+        var rem = Bignum()
+        for i in stride(from: nb - 1, through: 0, by: -1) {
+            rem.shl(1)
+            if (n.w[i >> 6] >> UInt64(i & 63)) & 1 != 0 { rem.w[0] |= 1 }
+            if rem.cmp(d) >= 0 {
+                rem.sub(d)
+                q.w[i >> 6] |= 1 << UInt64(i & 63)
+            }
+        }
+        var r2 = rem            // rem < d; round up iff 2*rem >= d
+        r2.shl(1)
+        if r2.cmp(d) >= 0 { q.addOne() }
+        return q
+    }
+}
+
+/// Parse an exact decimal string — [sign] digits [. digits] [e[sign]digits] —
+/// into a 256-bit fpx value (value * 2^128, round to nearest, half-up on the
+/// magnitude; an exact tie is impossible for <= 128 fractional digits, and
+/// beyond that the parse is still well-defined). Throws on malformed input or
+/// |value| >= 2^127 (outside the fpx range).
+func fpxFromDecimal(_ text: String) throws -> FpxLimbs {
+    func fail(_ why: String) -> PTError {
+        PTError("bad decimal \"\(text)\": \(why)")
+    }
+    func isDigit(_ ch: Character) -> Bool { ch >= "0" && ch <= "9" }
+
+    var s = text.trimmingCharacters(in: .whitespaces)
+    var neg = false
+    if let f = s.first, f == "+" || f == "-" { neg = f == "-"; s = String(s.dropFirst()) }
+
+    var intDigits = "", fracDigits = ""
+    var inFrac = false, seenDot = false
+    var exp = 0
+    var i = s.startIndex
+    var done = false
+    while !done && i < s.endIndex {
+        let ch = s[i]
+        if ch == "." {
+            if seenDot { throw fail("second decimal point") }
+            seenDot = true
+            inFrac = true
+        } else if ch == "e" || ch == "E" {
+            let expText = String(s[s.index(after: i)...])
+            var es = expText, eneg = false
+            if let f = es.first, f == "+" || f == "-" { eneg = f == "-"; es = String(es.dropFirst()) }
+            guard !es.isEmpty, es.allSatisfy(isDigit), let e = Int(es), e <= 1000 else {
+                throw fail("bad exponent \"\(expText)\"")
+            }
+            exp = eneg ? -e : e
+            done = true
+        } else if isDigit(ch) {
+            if inFrac { fracDigits.append(ch) } else { intDigits.append(ch) }
+        } else {
+            throw fail("unexpected character '\(ch)'")
+        }
+        i = s.index(after: i)
+    }
+    guard !intDigits.isEmpty || !fracDigits.isEmpty else { throw fail("no digits") }
+
+    var n = Bignum()
+    for ch in intDigits + fracDigits {
+        n.mulAdd(10, UInt64(ch.wholeNumberValue!))
+    }
+    n.shl(128)
+    let e = exp - fracDigits.count
+    var q: Bignum
+    if e >= 0 {
+        q = n
+        for _ in 0..<e { q.mulAdd(10, 0) }
+    } else {
+        q = Bignum.divRound(n, Bignum.pow10(-e))
+    }
+    guard q.bitLength <= 255 else {
+        throw fail("value outside fpx range (|v| < 2^127 required)")
+    }
+
+    var limbs = [UInt32](repeating: 0, count: 8)
+    for (wi, word) in q.w.enumerated() where wi < 8 {
+        limbs[2 * wi] = UInt32(truncatingIfNeeded: word)
+        limbs[2 * wi + 1] = UInt32(truncatingIfNeeded: word >> 32)
+    }
+    if neg && !q.isZero {
+        var carry: UInt32 = 1
+        for j in 0..<8 {
+            let (s1, o1) = (~limbs[j]).addingReportingOverflow(carry)
+            limbs[j] = s1
+            carry = o1 ? 1 : 0
+        }
+        // carry out of limb 7 would mean q == 2^255 — excluded above
+    }
+    return FpxLimbs(limbs)
+}
+
+/// fpx -> Double (~16 significant digits; for display and heuristics only —
+/// deep-zoom math never round-trips through a Double).
+func fpxToDouble(_ f: FpxLimbs) -> Double {
+    // Display/heuristic conversion (~16 significant digits; deep-zoom math
+    // never round-trips through a Double). Negate to the magnitude first, so
+    // the two 128-bit halves convert without signed-cancellation loss.
+    var m = f.limbs
+    var neg = false
+    if m[7] & 0x8000_0000 != 0 {
+        neg = true
+        var carry: UInt32 = 1
+        for i in 0..<8 {
+            let (s, o) = (~m[i]).addingReportingOverflow(carry)
+            m[i] = s
+            carry = o ? 1 : 0
+        }
+    }
+    // Exact binary literals: 2^32, 2^64, 2^96, 2^128.
+    let p32 = 4_294_967_296.0, p64 = 18_446_744_073_709_551_616.0
+    let p96 = 79_228_162_514_264_337_593_543_950_336.0
+    let p128 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0
+    // magnitude = hi128 * 2^128 + lo128; value = hi128 + lo128 / 2^128
+    let hiLo = UInt64(m[4]) | (UInt64(m[5]) << 32)
+    let hiHi = UInt64(m[6]) | (UInt64(m[7]) << 32)
+    var d = Double(hiHi) * p64 + Double(hiLo)
+    d += Double(m[3]) / p32 + Double(m[2]) / p64
+    d += Double(m[1]) / p96 + Double(m[0]) / p128
+    return neg ? -d : d
+}
+
+// ----------------------------------------------------------------------------
 // Self-test: GPU double-float math vs CPU doubles, plus Params layout check.
 // ----------------------------------------------------------------------------
 
@@ -667,6 +920,9 @@ func runSelftest(o: Options) throws -> Int32 {
         p.imEnd = DFPair(hi: -3.125, lo: 0.375)
         p.convRadius = DFPair(hi: 0.001, lo: 0.0)
         p.n = 12345; p.H = 678; p.W = 91011; p.maxIter = 20000; p.tOffset = 7
+        p.centerRe = FpxLimbs([1, 2, 3, 4, 5, 6, 7, 8])
+        p.centerIm = FpxLimbs([0xDEADBEEF, 0, 0, 0, 0, 0, 0, 0x12345678])
+        p.epsRe = FpxLimbs([0xFFFF_FFFF, 0, 0, 0, 0, 0, 0, 0x7FFF_FFFF])
 
         let expected: [UInt32] = [
             p.reStart.hi.bitPattern, p.reStart.lo.bitPattern,
@@ -675,11 +931,14 @@ func runSelftest(o: Options) throws -> Int32 {
             UInt32(bitPattern: p.n), UInt32(bitPattern: p.H),
             UInt32(bitPattern: p.W), UInt32(bitPattern: p.maxIter),
             UInt32(bitPattern: p.tOffset),
+            p.centerRe.l0, p.centerRe.l7,
+            p.centerIm.l0, p.centerIm.l7,
+            p.epsRe.l0, p.epsRe.l7,
         ]
         guard let pbuf = renderer.device.makeBuffer(bytes: &p,
                                                     length: MemoryLayout<Params>.stride,
                                                     options: .storageModeShared),
-              let obuf = renderer.device.makeBuffer(length: 10 * 4,
+              let obuf = renderer.device.makeBuffer(length: 16 * 4,
                                                     options: .storageModeShared) else {
             throw PTError("buffer allocation failed in selftest")
         }
@@ -687,8 +946,11 @@ func runSelftest(o: Options) throws -> Int32 {
                               gridThreads: 1, threadgroup: 1)
         let got = obuf.contents().assumingMemoryBound(to: UInt32.self)
         let fieldNames = ["reStart.hi", "reStart.lo", "imEnd.hi", "imEnd.lo",
-                          "convRadius.lo", "n", "H", "W", "maxIter", "tOffset"]
-        for i in 0..<10 where got[i] != expected[i] {
+                          "convRadius.lo", "n", "H", "W", "maxIter", "tOffset",
+                          "centerRe[0]", "centerRe[7]",
+                          "centerIm[0]", "centerIm[7]",
+                          "epsRe[0]", "epsRe[7]"]
+        for i in 0..<16 where got[i] != expected[i] {
             issues.append("Params layout mismatch at \(fieldNames[i]): " +
                           "got 0x\(String(got[i], radix: 16)), expected 0x\(String(expected[i], radix: 16))")
         }
@@ -1008,6 +1270,61 @@ func runSelftest(o: Options) throws -> Int32 {
         let summary = fpxFnNames.enumerated()
             .map { "\($0.element) \(worst[$0.offset])" }.joined(separator: ", ")
         print("fpx selftest: \(issues.count == before ? "OK" : "FAIL") (max ulps: \(summary))")
+    }
+
+    // ---- 5. exact decimal -> fpx parser (host-side, no GPU) ----
+    do {
+        let before = issues.count
+        func parseExpect(_ text: String, _ want: [UInt32], _ label: String) {
+            do {
+                let got = try fpxFromDecimal(text)
+                if got.limbs != want {
+                    issues.append("fpx parse \(label): \"\(text)\" -> \(got.limbs.map { String($0, radix: 16) }), want \(want.map { String($0, radix: 16) })")
+                }
+            } catch {
+                issues.append("fpx parse \(label): \"\(text)\" threw \(error)")
+            }
+        }
+        // Exact limb patterns (powers of two and small integers).
+        parseExpect("0.5", [0, 0, 0, 0x8000_0000, 0, 0, 0, 0], "half")
+        parseExpect("1", [0, 0, 0, 0, 1, 0, 0, 0], "one")
+        // -1 as fpx is the integer -2^128: upper 128 bits set, lower clear.
+        parseExpect("-1", [0, 0, 0, 0,
+                           0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF], "neg one")
+        // -0.5 = -2^127: bits 127..255 set in two's complement.
+        parseExpect("-0.5", [0, 0, 0, 0x8000_0000, 0xFFFF_FFFF, 0xFFFF_FFFF,
+                             0xFFFF_FFFF, 0xFFFF_FFFF], "neg half")
+        parseExpect("0.25", [0, 0, 0, 0x4000_0000, 0, 0, 0, 0], "quarter")
+        parseExpect("9.5367431640625e-07", [0, 0, 0, 0x1000, 0, 0, 0, 0], "2^-20")
+        parseExpect("1e-40", [0, 0, 0, 0, 0, 0, 0, 0], "below ulp rounds to 0")
+        parseExpect("+3", [0, 0, 0, 0, 3, 0, 0, 0], "plus sign")
+        // Proximity: the fpx parse is far finer than a Double, so |fpx -
+        // Double(text)| must stay within Double precision.
+        for (text, label) in [("0.1", "tenth"), ("0.3", "third"),
+                              ("-3.14159265358979323846", "pi 20d"),
+                              ("1.25107482035e-06", "default eps"),
+                              ("12345.6789", "num"), ("1e30", "big"),
+                              ("-0.0805335270615", "default center re"),
+                              ("0.000000426876074501", "default center im")] {
+            guard let d = Double(text) else { continue }
+            do {
+                let v = fpxToDouble(try fpxFromDecimal(text))
+                let scale = max(abs(d), 1e-300)
+                if abs(v - d) > scale * 1e-14 {
+                    issues.append("fpx parse \(label): \"\(text)\" -> \(v), Double says \(d)")
+                }
+            } catch {
+                issues.append("fpx parse \(label): threw \(error)")
+            }
+        }
+        // Malformed / out-of-range input must throw.
+        for bad in ["1e39", "1e40", "-1e39", "abc", "1.2.3", "1e", "", "1e99999", "1e+"] {
+            do {
+                _ = try fpxFromDecimal(bad)
+                issues.append("fpx parse: \"\(bad)\" accepted but should throw")
+            } catch { /* expected */ }
+        }
+        print("fpx parse: \(issues.count == before ? "OK" : "FAIL")")
     }
 
     if !issues.isEmpty { allOK = false }

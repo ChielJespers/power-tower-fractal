@@ -483,6 +483,13 @@ df df_atan2(df y, df x) {
 struct Params {
     df reStart, reEnd, imStart, imEnd, convRadius;
     int n, H, W, maxIter, tOffset;
+    // Deep-zoom fields: the domain center and epsilon (real half-range; the
+    // imaginary half-range is identical) as exact 256-bit fixed-point values
+    // (8 x uint32, LSB first, 128 fractional bits), parsed from decimal
+    // strings on the host. Ignored by every non-deep kernel.
+    uint centerRe[8];
+    uint centerIm[8];
+    uint epsRe[8];
 };
 
 // Pixel coordinate mapping, faithful to the CUDA kernels (including their
@@ -1867,4 +1874,10 @@ kernel void paramcheck(device uint* out [[buffer(0)]],
     out[7] = uint(p.W);
     out[8] = uint(p.maxIter);
     out[9] = uint(p.tOffset);
+    out[10] = p.centerRe[0];
+    out[11] = p.centerRe[7];
+    out[12] = p.centerIm[0];
+    out[13] = p.centerIm[7];
+    out[14] = p.epsRe[0];
+    out[15] = p.epsRe[7];
 }
