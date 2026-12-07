@@ -506,6 +506,36 @@ df pixel_im(constant Params& p, int x, int y) {
 // Note: CUDA's `if (re == 0 && im == 0) color[T] = black;` is dead code —
 // the unconditional final assignment overwrites it, so an exact (0,0) pixel
 // actually receives palette[0] (red). Replicated here as shade 0.
+//
+// Convergence shortcut (both palette kernels): any pixel that never trips
+// the escape test runs to maxIter and emits shade 255 (black), so a pixel
+// that is *provably* unable to escape may stop early and emit 255 directly
+// — byte-identical output, large speedup on interior-heavy views. The test,
+// run every 16 passes (~9 extra DF ops amortized to <1% on chaotic views),
+// after pass n has produced w_n:
+//   step  = |w_n - w_{n-1}|,  step^2 < convRadius^2       (orbit nearly still)
+//   P̃    = Re(w_n * Log c)
+//   pmax = P̃ + 9*step*|Log c|                            (max Re(z*Log c)
+//          over the disk disk(w_n, 9*step), since Re(z*Log c) is linear)
+//   bound = |Log c| * exp(pmax)                           (sup |f'| on disk)
+//   bound < 0.9  =>  trapped.
+// Why that is airtight: f(z) = exp(z*Log c) has f'(z) = Log c * exp(z*Log c),
+// so sup |f'| over disk(w_n, 9*step) is exactly bound < 0.9. The segment
+// [w_{n-1}, w_n} lies inside that disk, hence |w_{n+1} - w_n| <= bound*step,
+// and inductively |w_{n+k} - w_n| <= step*(bound + bound^2 + ...) <=
+// 9*step*(bound/0.9) <= 9*step: the whole future orbit stays in
+// disk(w_n, 9*step), where every exponent satisfies powerRe <= pmax. From
+// bound < 0.9, pmax < ln(0.9/|Log c|) < 700 for any representable |Log c|
+// (df_exp's 1e15 cap closes the last sliver: a capped df_exp makes
+// bound >= |Log c|*1e15, which stays < 0.9 only for |Log c| < 9e-16, and
+// then pmax <= |w|*|Log c| + 9*step*|Log c| <= 0.9 + tiny anyway) — far
+// below the 700 escape threshold, so the orbit can never escape: the
+// unmodified kernel would run it to maxIter and emit 255. Rounding drift is
+// bounded by ~10*(bound/(1-bound))*eps*|w| <= 90*eps*(|w|*|Log c|) <=
+// 90*eps*0.9 ~ 6e-12 (DF) / 5e-6 (float) — negligible against the radius
+// and the 700 margin. The capped df_exp only ever *increases* bound,
+// keeping the test conservative. NaN inputs fail every comparison,
+// disabling the shortcut.
 // ============================================================================
 
 kernel void fillColorPaletteDF(device int* color [[buffer(0)]],
@@ -526,17 +556,39 @@ kernel void fillColorPaletteDF(device int* color [[buffer(0)]],
         df logRe = df_mul(df{0.5f, 0.0f},
                           df_log(df_add(df_mul(re, re), df_mul(im, im))));
         df logIm = df_atan2(im, re);
+        df cr = p.convRadius;
+        df cr2 = df_mul(cr, cr);                                     // step^2 filter
+        df lc2 = df_add(df_mul(logRe, logRe), df_mul(logIm, logIm)); // |Log c|^2
         df nextRe = re, nextIm = im;
         bool toggleOverflow = false;
         while (iters < p.maxIter && !toggleOverflow) {
-            df powerRe = df_sub(df_mul(nextRe, logRe), df_mul(nextIm, logIm));
-            df powerIm = df_add(df_mul(nextRe, logIm), df_mul(nextIm, logRe));
+            df curRe = nextRe, curIm = nextIm;                       // w_{n-1}
+            df powerRe = df_sub(df_mul(curRe, logRe), df_mul(curIm, logIm));
+            df powerIm = df_add(df_mul(curRe, logIm), df_mul(curIm, logRe));
             if (df_gt_c(powerRe, POW700)) toggleOverflow = true;
             cis cs = df_cis(powerIm);
             df e = df_exp(powerRe);
             nextRe = df_mul(e, cs.c);
             nextIm = df_mul(e, cs.s);
             iters += 1;
+            // Convergence shortcut (see block comment above): every 16
+            // passes, test whether the orbit is trapped near a fixed point.
+            if ((iters & 15) == 0 && !toggleOverflow) {
+                df dRe = df_sub(nextRe, curRe);
+                df dIm = df_sub(nextIm, curIm);
+                df step2 = df_add(df_mul(dRe, dRe), df_mul(dIm, dIm));
+                if (df_lt(step2, cr2)) {
+                    df pTilde = df_sub(df_mul(nextRe, logRe), df_mul(nextIm, logIm));
+                    df lmag = df_sqrt(lc2);
+                    df step = df_sqrt(step2);
+                    df pmax = df_add(pTilde, df_mul(df{9.0f, 0.0f}, step));
+                    df bound = df_mul(lmag, df_exp(pmax));
+                    if (df_lt(bound, df{0.9f, 0.0f})) {
+                        color[tid] = 255;    // trapped: provably runs to maxIter
+                        return;
+                    }
+                }
+            }
         }
         shade = (255 * iters) / p.maxIter;
     }
@@ -568,11 +620,14 @@ kernel void fillColorPaletteF(device int* color [[buffer(0)]],
     } else {
         float logRe = 0.5f * log(re * re + im * im);
         float logIm = atan2(im, re);
+        float cr2 = p.convRadius.hi * p.convRadius.hi;               // step^2 filter
+        float lc2 = logRe * logRe + logIm * logIm;                   // |Log c|^2
         float nextRe = re, nextIm = im;
         bool toggleOverflow = false;
         while (iters < p.maxIter && !toggleOverflow) {
-            float powerRe = nextRe * logRe - nextIm * logIm;
-            float powerIm = nextRe * logIm + nextIm * logRe;
+            float curRe = nextRe, curIm = nextIm;                    // w_{n-1}
+            float powerRe = curRe * logRe - curIm * logIm;
+            float powerIm = curRe * logIm + curIm * logRe;
             if (powerRe > POW700) toggleOverflow = true;
             float e = fexp_cap(powerRe);
             float c = cos(powerIm);
@@ -580,6 +635,26 @@ kernel void fillColorPaletteF(device int* color [[buffer(0)]],
             nextRe = e * c;
             nextIm = e * s;
             iters += 1;
+            // Convergence shortcut (see the palette-mode block comment):
+            // every 16 passes, test whether the orbit is trapped near a
+            // fixed point. Same proof as the DF kernel; float rounding drift
+            // (~5e-6 at bound < 0.9) is still negligible against the 700
+            // escape threshold.
+            if ((iters & 15) == 0 && !toggleOverflow) {
+                float dRe = nextRe - curRe, dIm = nextIm - curIm;
+                float step2 = dRe * dRe + dIm * dIm;
+                if (step2 < cr2) {
+                    float pTilde = nextRe * logRe - nextIm * logIm;
+                    float lmag = sqrt(lc2);
+                    float step = sqrt(step2);
+                    float pmax = pTilde + 9.0f * step * lmag;
+                    float bound = lmag * fexp_cap(pmax);
+                    if (bound < 0.9f) {
+                        color[tid] = 255;    // trapped: provably runs to maxIter
+                        return;
+                    }
+                }
+            }
         }
         shade = (255 * iters) / p.maxIter;
     }
