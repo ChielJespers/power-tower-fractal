@@ -32,6 +32,10 @@ struct df { float hi; float lo; };
 #define DF_TWO_PROD_FMA 1
 #define SQRT_HALF   0.70710676908493042f
 #define INV_TWO_PI  0.15915493667125702f
+#define TWO_OVER_PI 0.63661977236758134f   // 2/pi; float rounding of the product
+                                           // can only shift the quadrant choice
+                                           // within ~1e-7 of a pi/4 boundary,
+                                           // which the transform absorbs (see df_cis)
 #define EXP_CAP_X   34.538776397705078f   // ln(1e15)
 #define EXP_CAP_V   999999986991104.0f    // float(1e15)
 #define EXP_MIN_X   -87.0f
@@ -350,19 +354,34 @@ df df_reduce_2pi(df x) {
 
 struct cis { df c; df s; };
 
-// (cos x, sin x) sharing one argument reduction. Series valid for |r| <= pi:
-// cos to r^30/30! (truncation ~3e-17), sin to r^29/29! (~3e-17).
+// (cos x, sin x) sharing one argument reduction, in two stages.
+//
+// Stage 1 reduces modulo 2*pi (df_reduce_2pi: chunked exact products, second
+// wrap, NaN / noisy-regime semantics), leaving r0 in [-pi, pi]. Stage 2 folds
+// to a quadrant: n = round(r0 * 2/pi) in {-2..2}, r = r0 - n*(pi/2) in
+// [-pi/4, pi/4], and the quadrant transform is applied branchlessly
+// (k = n mod 4, odd k swaps cos/sin):
+//   k=0: ( cos r,  sin r)   k=1: (-sin r, cos r)
+//   k=2: (-cos r, -sin r)   k=3: ( sin r, -cos r)
+//
+// n*(pi/2) is an exact float scaling of the HALF_PI pair (|n| <= 2), so the
+// only fold error is HALF_PI's ~48-bit representation of pi/2: <= ~6e-15
+// absolute -- five orders below the 2*pi reduction's own error at moderate
+// |x| and far below the cos/sin selftest tolerance. A mischosen n near a
+// pi/4 boundary (float rounding of q) only overshoots |r| by ~1e-7; the
+// transform identity holds for whichever n was used, and the series
+// truncation is unchanged at that scale.
+//
+// Series valid for |r| <= pi/4 (+eps): cos to r^16/16! (truncation ~2e-18),
+// sin to r^17/17! (~8e-20) -- both below the ~48-bit DF noise floor.
 cis df_cis(df x) {
-    df r = df_reduce_2pi(x);
+    df r0 = df_reduce_2pi(x);
+    if (r0.hi != r0.hi) return cis{r0, r0};            // NaN in, NaN out
+    float q = r0.hi * TWO_OVER_PI;                     // |q| <= 2 + eps
+    long n = (long)floor(q + 0.5f);                    // in {-2..2}
+    df r = df_sub(r0, df{(float)n * HALF_PI.hi, (float)n * HALF_PI.lo});
     df r2 = df_mul(r, r);
-    df pc = COS_C15;
-    pc = df_add(df_mul(pc, r2), COS_C14);
-    pc = df_add(df_mul(pc, r2), COS_C13);
-    pc = df_add(df_mul(pc, r2), COS_C12);
-    pc = df_add(df_mul(pc, r2), COS_C11);
-    pc = df_add(df_mul(pc, r2), COS_C10);
-    pc = df_add(df_mul(pc, r2), COS_C9);
-    pc = df_add(df_mul(pc, r2), COS_C8);
+    df pc = COS_C8;
     pc = df_add(df_mul(pc, r2), COS_C7);
     pc = df_add(df_mul(pc, r2), COS_C6);
     pc = df_add(df_mul(pc, r2), COS_C5);
@@ -371,13 +390,7 @@ cis df_cis(df x) {
     pc = df_add(df_mul(pc, r2), COS_C2);
     pc = df_add(df_mul(pc, r2), COS_C1);
     pc = df_add(df_mul(pc, r2), COS_C0);
-    df ps = SIN_C14;
-    ps = df_add(df_mul(ps, r2), SIN_C13);
-    ps = df_add(df_mul(ps, r2), SIN_C12);
-    ps = df_add(df_mul(ps, r2), SIN_C11);
-    ps = df_add(df_mul(ps, r2), SIN_C10);
-    ps = df_add(df_mul(ps, r2), SIN_C9);
-    ps = df_add(df_mul(ps, r2), SIN_C8);
+    df ps = SIN_C8;
     ps = df_add(df_mul(ps, r2), SIN_C7);
     ps = df_add(df_mul(ps, r2), SIN_C6);
     ps = df_add(df_mul(ps, r2), SIN_C5);
@@ -386,7 +399,15 @@ cis df_cis(df x) {
     ps = df_add(df_mul(ps, r2), SIN_C2);
     ps = df_add(df_mul(ps, r2), SIN_C1);
     ps = df_add(df_mul(ps, r2), SIN_C0);
-    return cis{pc, df_mul(r, ps)};
+    df sv = df_mul(r, ps);                             // sin r = r * ps(r)
+    long k = n & 3;                                    // two's complement: -2 -> 2, -1 -> 3
+    df c = (k & 1) ? sv : pc;
+    df s = (k & 1) ? pc : sv;
+    float m1 = (((k >> 1) ^ k) & 1) ? -1.0f : 1.0f;    // negate cos for k in {1, 2}
+    float m2 = ((k >> 1) & 1) ? -1.0f : 1.0f;          // negate sin for k in {2, 3}
+    c.hi *= m1; c.lo *= m1;
+    s.hi *= m2; s.lo *= m2;
+    return cis{c, s};
 }
 
 // atan(q): reciprocal reduction for |q| > 1 (atan(q) = sign(q)*pi/2 - atan(1/q)),

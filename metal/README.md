@@ -41,7 +41,13 @@ hardware-fused-multiply-add TwoProduct (with a Dekker-splitting fallback,
 `DF_TWO_PROD_FMA`) plus DF transcendentals (frexp / k-split range reduction
 + series). This covers deep zooms to roughly 14 decimal digits. The FMA
 TwoProduct is ~1.3× faster end-to-end than Dekker splitting (measured on
-Apple M5 Pro) with bit-identical output.
+Apple M5 Pro) with bit-identical output. `cos`/`sin` share a two-stage
+argument reduction: a modulo-2π reduction, then a quadrant fold to
+[-π/4, π/4] with a branchless transform. The shorter argument range lets
+the Horner series stop at 9 coefficients each (truncation ~2e-18, below
+the DF noise floor) instead of 16/15 over the full [-π, π] range — ~1.25×
+faster end-to-end and slightly more accurate than the single-stage
+reduction (deep-zoom output stays byte-identical).
 
 When a domain is coarse enough that plain float32 pixel coordinates are
 unambiguous (pixel step comfortably larger than the float32 resolution at
@@ -104,3 +110,13 @@ converged↔escaped directions — the expected signature of 48-bit vs 53-bit
 chaotic amplification. A shallow-zoom variant matches 99.9%, and forcing
 the float32 kernel (`--fast`) drops to 82%, confirming the DF path is the
 high-fidelity one.
+
+The quadrant-fold `cis` was verified against the pre-fold build: deep-zoom
+(`--epsilon 1e-9`) and color renders are byte-identical; on the default view
+1.9% of pixels flip at chaotic boundaries (expected when the series rounding
+changes). Adjudicating exactly those flipped pixels against the pure-double
+reference, the folded build matches slightly better — 5,290 vs 5,225
+exact-RGB wins, 98.96% vs 98.95% full-image match. A dedicated cis probe
+(dense sweep, exact π/4 boundaries, large magnitudes, specials) confirms the
+fold is strictly more accurate: 5.4e-14 vs 6.8e-14 max error over the sweep,
+identical at boundaries and in the noisy large-|x| regime.
