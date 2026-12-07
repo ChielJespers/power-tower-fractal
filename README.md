@@ -15,3 +15,18 @@ imStart = 0.23,
 imEnd = 0.24
 
 [Spiral](https://youtu.be/aN6lpqwHddw)
+
+# Native macOS (Metal) port
+
+The `metal/` directory contains an Apple Silicon port of the three CUDA
+renderers (`main.cu`, `linzoom.cu`, `color.cu`) as Metal compute shaders.
+Deep-zoom precision is emulated with a double-float (48-bit) representation,
+with automatic float32 selection for coarse domains. Build and run:
+
+```sh
+make metal
+./metal/powertower-metal --help
+```
+
+See [metal/README.md](metal/README.md) for details, options, and known
+divergences from the CUDA originals.
