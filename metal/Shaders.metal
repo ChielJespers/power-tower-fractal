@@ -1448,6 +1448,19 @@ fpx fpx_from_float(float d) {
     return r;
 }
 
+// fpx -> df pair: round to float, then round the exact fpx residual to float
+// as well (~48 bits combined). Deep-zoom fpx reference orbits are emitted in
+// the same orb df format as refOrbit, so the float32 delta loop consumes
+// them unchanged. Requires the value to round-trip through fpx_from_float
+// (|v| <= 2^126); the reference orbit is capped at 1e15 by fpx_exp, so this
+// holds. Tiny values yield df{0, lo} (fpx_from_float maps denormals to zero)
+// which df ops handle like any other pair.
+df fpx_to_df(fpx a) {
+    float hi = fpx_to_float(a);
+    float lo = fpx_to_float(fpx_sub(a, fpx_from_float(hi)));
+    return df{hi, lo};
+}
+
 // divide: a / b, round to nearest. Newton reciprocal from a 24-bit float
 // seed — the relative error squares per step (2^-24 -> 2^-48 -> 2^-96), but
 // the fpx roundings of the iteration floor y at ~2^-129 ABSOLUTE, so
@@ -1661,6 +1674,96 @@ kernel void selftestFpx(device uint* out [[buffer(0)]],
     else if (fn == 7) r = fpx_cis(x).c;
     else              r = fpx_cis(x).s;
     for (int k = 0; k < 8; k++) out[id * 8 + k] = r.v[k];
+}
+
+// Deep-zoom reference orbit, in two kernels sharing the refOrbit orb/prref
+// contract (defined above the fpx section, which both need), but iterating
+// W_0..W_maxIter in 256-bit fixed point from the exact decimal center rather
+// than from the DF pixel_re/pixel_im of the center pixel — at deep eps the DF
+// coordinate rounds every pixel onto the center, which is exactly what deep
+// zoom must avoid.
+//
+// Why two kernels: MTLCompilerService segfaults inside libLLVM (SIGSEGV at
+// 0x8 in a MachineFunctionPass) on several formulations of this computation.
+// Bisected against a minimal probe library; the crash needs a control-flow
+// join (early return or if-wrap) in the same kernel as fpx_atan2, and a
+// third form hits it with fpx_to_df of a buffer-loaded value inside the
+// orbit kernel. The split below keeps each kernel to a formulation that
+// compiles: refOrbitDeepLref is branchless (log + atan2 + the orb[0]/orb[1]
+// df pair), refOrbitDeep carries the early returns and the orbit loop only,
+// taking L_ref back as limbs. Verified numerically identical to the merged
+// form by the selftest cross-check against refOrbit.
+//
+// The center limbs arrive through a dedicated `center` buffer (16 uints:
+// centerRe in [0..7], centerIm in [8..15]) rather than through Params, even
+// though p.centerRe / p.centerIm hold the same values — constant-struct
+// member reads feeding fpx_atan2 are another crashing form. The host fills
+// both copies from the same parsed limbs.
+//
+// refOrbitDeepLref: L_ref = Log c_ref = (0.5*log(re^2+im^2), atan2(im, re))
+// in fpx, emitted as the orb[0]/orb[1] df pair and as raw limbs in lref[0..15]
+// for refOrbitDeep. Branchless: a degenerate center produces finite garbage
+// that refOrbitDeep's guards discard.
+kernel void refOrbitDeepLref(device df* orb [[buffer(0)]],
+                             device uint* lref [[buffer(1)]],
+                             constant uint* center [[buffer(2)]],
+                             uint id [[thread_position_in_grid]]) {
+    fpx re, im;
+    for (int k = 0; k < 8; k++) {
+        re.v[k] = center[id * 16 + k];
+        im.v[k] = center[id * 16 + 8 + k];
+    }
+    fpx m2 = fpx_add(fpx_mul(re, re), fpx_mul(im, im));
+    fpx logRe = fpx_mul(FPX_HALF, fpx_log(m2));
+    fpx logIm = fpx_atan2(im, re);
+    orb[0] = fpx_to_df(logRe);
+    orb[1] = fpx_to_df(logIm);
+    for (int k = 0; k < 8; k++) lref[id * 16 + k] = logRe.v[k];
+    for (int k = 0; k < 8; k++) lref[id * 16 + 8 + k] = logIm.v[k];
+}
+
+// refOrbitDeep: the orbit itself. Each W_k / Re(W_k*L_ref) is rounded to the
+// df/float orb format via fpx_to_df / fpx_to_float, so
+// fillColorPalettePerturbDeep consumes it exactly like the DF reference.
+// Escape test is the exact fpx comparison against 700 (refOrbit's df_gt_c
+// equivalent). Degenerate centers (zero, or re^2+im^2 underflowing the fpx
+// ulp) leave the validity flag at 0 and the host falls back.
+kernel void refOrbitDeep(device df* orb [[buffer(0)]],
+                         device float* prref [[buffer(1)]],
+                         constant Params& p [[buffer(2)]],
+                         constant uint* center [[buffer(3)]],
+                         constant uint* lref [[buffer(4)]],
+                         uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+    prref[p.maxIter] = 0.0f;
+    fpx re, im;
+    for (int k = 0; k < 8; k++) {
+        re.v[k] = center[k];
+        im.v[k] = center[8 + k];
+    }
+    if (fpx_eq(re, FPX_Z) && fpx_eq(im, FPX_Z)) return;
+    fpx m2 = fpx_add(fpx_mul(re, re), fpx_mul(im, im));
+    if (fpx_eq(m2, FPX_Z)) return;                 // |c| below the fpx ulp
+    fpx logRe, logIm;
+    for (int k = 0; k < 8; k++) {
+        logRe.v[k] = lref[k];
+        logIm.v[k] = lref[8 + k];
+    }
+    fpx curRe = re, curIm = im;
+    for (int k = 0; k <= p.maxIter; k++) {
+        orb[2 + 2 * k]     = fpx_to_df(curRe);     // W_k
+        orb[2 + 2 * k + 1] = fpx_to_df(curIm);
+        if (k == p.maxIter) break;
+        fpx powerRe = fpx_sub(fpx_mul(curRe, logRe), fpx_mul(curIm, logIm));
+        fpx powerIm = fpx_add(fpx_mul(curRe, logIm), fpx_mul(curIm, logRe));
+        prref[k] = fpx_to_float(powerRe);
+        if (fpx_gt(powerRe, FPX_POW700)) return;   // reference escaped: invalid
+        fpxcis cs = fpx_cis(powerIm);
+        fpx e = fpx_exp(powerRe);
+        curRe = fpx_mul(e, cs.c);
+        curIm = fpx_mul(e, cs.s);
+    }
+    prref[p.maxIter] = 1.0f;                       // valid
 }
 
 // ============================================================================

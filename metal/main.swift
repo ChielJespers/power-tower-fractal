@@ -907,6 +907,101 @@ func fpxULPs(_ g: [UInt32], _ e: [UInt32]) -> UInt64 {
     return (UInt64(d[1]) << 32) | UInt64(d[0])
 }
 
+/// Selftest section 6: run refOrbit and refOrbitDeep over the same shallow
+/// domain and compare orb/prref. Kept out of line so a Metal failure here is
+/// recorded as an issue instead of aborting the run.
+func runRefOrbitDeepCrossCheck(renderer: Renderer, issues: inout [String]) throws {
+    let before = issues.count
+    let maxIter = 64
+    var p = Params()
+    let cRe = -0.0805335270615, cIm = 0.000000426876074501
+    let eps = 1e-3
+    p.reStart = DFPair(cRe - eps); p.reEnd = DFPair(cRe + eps)
+    p.imStart = DFPair(cIm - eps); p.imEnd = DFPair(cIm + eps)
+    p.convRadius = DFPair(1e-3)
+    p.n = 64 * 64; p.H = 64; p.W = 64
+    p.maxIter = Int32(maxIter); p.tOffset = 0
+    p.centerRe = try fpxFromDecimal("-0.0805335270615")
+    p.centerIm = try fpxFromDecimal("0.000000426876074501")
+
+    let orbCount = 2 + 2 * (maxIter + 1)
+    // The deep reference is two kernels (see the shader comment: merged
+    // formulations crash MTLCompilerService). Both take the center limbs via
+    // a dedicated buffer; refOrbitDeepLref also emits the L_ref limbs that
+    // refOrbitDeep consumes. Layout matches the fill kernel: centerRe[0..7],
+    // centerIm[8..15], epsRe[16..23] (eps unused by these two, sent anyway).
+    var centerWords = [UInt32](repeating: 0, count: 24)
+    for k in 0..<8 {
+        centerWords[k] = p.centerRe.limbs[k]
+        centerWords[8 + k] = p.centerIm.limbs[k]
+        centerWords[16 + k] = p.epsRe.limbs[k]
+    }
+    guard let orbA = renderer.device.makeBuffer(
+              length: orbCount * MemoryLayout<DFPair>.stride, options: .storageModePrivate),
+          let orbB = renderer.device.makeBuffer(
+              length: orbCount * MemoryLayout<DFPair>.stride, options: .storageModePrivate),
+          let prA = renderer.device.makeBuffer(
+              length: (maxIter + 1) * MemoryLayout<Float>.stride, options: .storageModeShared),
+          let prB = renderer.device.makeBuffer(
+              length: (maxIter + 1) * MemoryLayout<Float>.stride, options: .storageModeShared),
+          let cbuf = renderer.device.makeBuffer(
+              bytes: &centerWords, length: centerWords.count * MemoryLayout<UInt32>.stride,
+              options: .storageModeShared),
+          let lrefBuf = renderer.device.makeBuffer(
+              length: 16 * MemoryLayout<UInt32>.stride, options: .storageModePrivate),
+          let pbuf = renderer.device.makeBuffer(
+              bytes: &p, length: MemoryLayout<Params>.stride, options: .storageModeShared) else {
+        throw PTError("buffer allocation failed in selftest (refOrbitDeep)")
+    }
+    try renderer.dispatch(kernel: "refOrbit",
+                          buffers: [(orbA, 0), (prA, 1), (pbuf, 2)],
+                          gridThreads: 1, threadgroup: 1)
+    try renderer.dispatch(kernel: "refOrbitDeepLref",
+                          buffers: [(orbB, 0), (lrefBuf, 1), (cbuf, 2)],
+                          gridThreads: 1, threadgroup: 1)
+    try renderer.dispatch(kernel: "refOrbitDeep",
+                          buffers: [(orbB, 0), (prB, 1), (pbuf, 2), (cbuf, 3), (lrefBuf, 4)],
+                          gridThreads: 1, threadgroup: 1)
+    let dfA = orbA.contents().assumingMemoryBound(to: DFPair.self)
+    let dfB = orbB.contents().assumingMemoryBound(to: DFPair.self)
+    let prfA = prA.contents().assumingMemoryBound(to: Float.self)
+    let prfB = prB.contents().assumingMemoryBound(to: Float.self)
+
+    if prfA[maxIter] != 1.0 || prfB[maxIter] != 1.0 {
+        issues.append("refOrbitDeep cross-check: reference invalid " +
+                      "(df flag \(prfA[maxIter]), deep flag \(prfB[maxIter]))")
+        return
+    }
+    // Max relative divergence, split by output precision. The orb pairs are
+    // double-float: DF-vs-fpx computation error is ~1e-14, so 1e-12 is a real
+    // fidelity check. prref is float32: the two paths round slightly different
+    // intermediate values, so a 1-ulp rounding-boundary difference (~1.2e-7)
+    // is expected and harmless (prref only feeds the perturbation guards);
+    // allow 4 ulps.
+    var maxOrb = 0.0
+    var maxPr = 0.0
+    for j in 0..<orbCount {
+        let d = abs((Double(dfA[j].hi) + Double(dfA[j].lo)) -
+                    (Double(dfB[j].hi) + Double(dfB[j].lo))) /
+                max(1.0, abs(Double(dfA[j].hi) + Double(dfA[j].lo)))
+        maxOrb = max(maxOrb, d)
+    }
+    for k in 0..<maxIter {
+        let d = abs(Double(prfA[k]) - Double(prfB[k])) / max(1.0, abs(Double(prfA[k])))
+        maxPr = max(maxPr, d)
+    }
+    let orbTol = 1e-12
+    let prTol = 4.0 * Double(Float.ulpOfOne)
+    if maxOrb > orbTol {
+        issues.append("refOrbitDeep cross-check: orb rel diff \(maxOrb) exceeds \(orbTol)")
+    }
+    if maxPr > prTol {
+        issues.append("refOrbitDeep cross-check: prref rel diff \(maxPr) exceeds \(prTol)")
+    }
+    print("refOrbitDeep cross-check: orb \(maxOrb), prref \(maxPr) " +
+          "(\(issues.count == before ? "OK" : "FAIL"))")
+}
+
 func runSelftest(o: Options) throws -> Int32 {
     let renderer = try Renderer(shaderPath: try resolveShaderPath(explicit: o.shaders))
     var issues: [String] = []
@@ -1325,6 +1420,18 @@ func runSelftest(o: Options) throws -> Int32 {
             } catch { /* expected */ }
         }
         print("fpx parse: \(issues.count == before ? "OK" : "FAIL")")
+    }
+
+    // ---- 6. refOrbitDeep vs refOrbit (shallow-view cross-check) ----
+    // The deep reference iterates the exact decimal center in fpx; the DF
+    // reference iterates pixel_re(W/2, H/2). On a shallow view both track
+    // the same trajectory, so orb/prref must agree to within df rounding
+    // plus the ~1e-16 center-coordinate difference (bounded orbits do not
+    // amplify it measurably over this many passes).
+    do {
+        try runRefOrbitDeepCrossCheck(renderer: renderer, issues: &issues)
+    } catch {
+        issues.append("refOrbitDeep cross-check threw: \(error)")
     }
 
     if !issues.isEmpty { allOK = false }
