@@ -941,8 +941,14 @@ func fpxFromDecimal(_ text: String) throws -> FpxLimbs {
         throw fail("value outside fpx range (|v| < 2^127 required)")
     }
 
+    // q.w can carry high zero words: divRound allocates the quotient sized
+    // by the *pre-division* bit length (digits << 128 is huge for long
+    // decimals), so the significant words sit at the bottom. Trim before
+    // packing — with 5+ words the old loop indexed limbs out of bounds.
+    var qw = q.w
+    while qw.count > 1 && qw.last == 0 { qw.removeLast() }
     var limbs = [UInt32](repeating: 0, count: 8)
-    for (wi, word) in q.w.enumerated() where wi < 8 {
+    for (wi, word) in qw.enumerated() where wi < 8 {
         limbs[2 * wi] = UInt32(truncatingIfNeeded: word)
         limbs[2 * wi + 1] = UInt32(truncatingIfNeeded: word >> 32)
     }
@@ -1508,7 +1514,13 @@ func runSelftest(o: Options) throws -> Int32 {
                               ("1.25107482035e-06", "default eps"),
                               ("12345.6789", "num"), ("1e30", "big"),
                               ("-0.0805335270615", "default center re"),
-                              ("0.000000426876074501", "default center im")] {
+                              ("0.000000426876074501", "default center im"),
+                              // Regression: plain decimals past ~51 fractional
+                              // digits (GUI DecVal::toString output) overran
+                              // the limb-packing loop via high zero words in
+                              // divRound's quotient; they must parse now.
+                              ("0.00000000000013066455588360342916867959630026931230689131906087373921837291947859344327602907", "long plain eps"),
+                              ("-0.080533887262405541018157838148884170156306847689320380718483516684063000279962709", "long plain center re")] {
             guard let d = Double(text) else { continue }
             do {
                 let v = fpxToDouble(try fpxFromDecimal(text))
