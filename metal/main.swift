@@ -176,8 +176,16 @@ final class Renderer {
         var p = params
         let kernelName = useFloat ? fKernel : dfKernel
         let tg = useFloat ? threadgroupF : threadgroupDF
-        let chunkSize = 1 << 20
+        // Chunking: start at 1M pixels but split small frames into ~16-64
+        // chunks so slow renders get progress granularity; if a chunk turns
+        // out slow (> 0.5s) shrink subsequent chunks 4x (floor 8K). Per-pixel
+        // results are tOffset-deterministic, so chunk boundaries never change
+        // the frame — only dispatch count and progress cadence.
+        var chunkSize = min(1 << 20, max(1 << 15, n >> 4))
+        let minChunk = 1 << 16
 
+        let tAll = Date()
+        var chunkStart = tAll
         var t0 = 0
         while t0 < n {
             let count = min(chunkSize, n - t0)
@@ -203,11 +211,19 @@ final class Renderer {
             }
             let src = outBuf.contents().assumingMemoryBound(to: Int32.self)
             for i in 0..<count { results[t0 + i] = src[i] }
+            let now = Date()
+            let chunkDt = now.timeIntervalSince(chunkStart)
+            chunkStart = now
             t0 += count
-            if chunkProgress && n > 2 * chunkSize {
+            // Progress only once the render proves slow, so fast renders keep
+            // their stdout empty (GUI/web drain it for status lines).
+            if chunkProgress && now.timeIntervalSince(tAll) >= 0.5 {
                 let pct = 100 * t0 / n
                 print("  ... \(pct)%")
                 fflush(stdout)
+            }
+            if chunkDt > 0.5 && chunkSize > minChunk {
+                chunkSize = max(minChunk, chunkSize >> 2)
             }
         }
         return results
@@ -428,7 +444,7 @@ func renderPerturbation(renderer: Renderer, params: Params) throws -> [Int32]? {
     }
     return try renderer.render(params: params, dfKernel: "fillColorPalettePerturb",
                                fKernel: "fillColorPaletteF", useFloat: false,
-                               chunkProgress: Int(params.n) >= (2 << 20),
+                               chunkProgress: true,
                                extraBuffers: [(orbBuf, 2), (prrefBuf, 3)])
 }
 
@@ -521,7 +537,7 @@ func renderPerturbationDeep(renderer: Renderer, params: Params,
     }
     return try renderer.render(params: p, dfKernel: "fillColorPalettePerturbDeep",
                                fKernel: "fillColorPaletteF", useFloat: false,
-                               chunkProgress: Int(params.n) >= (2 << 20),
+                               chunkProgress: true,
                                extraBuffers: [(orbBuf, 2), (prrefBuf, 3),
                                               (centerBuf, 4), (hflagBuf, 5)],
                                postKernel: "fillColorPalettePerturbDeepFix",
@@ -572,7 +588,7 @@ func renderImage(renderer: Renderer, mode: RenderMode, spec: FrameSpec,
     } else {
         values = try renderer.render(params: p, dfKernel: dfKernel, fKernel: fKernel,
                                      useFloat: useFloat,
-                                     chunkProgress: spec.width * spec.height >= (2 << 20))
+                                     chunkProgress: true)
     }
 
     let W = spec.width, H = spec.height
