@@ -1780,10 +1780,10 @@ kernel void refOrbitDeep(device df* orb [[buffer(0)]],
 //   |c_ref| >= 64*eps, so |u| <= sqrt(2)/64 and the truncation error
 //   u^4/4 <= 6e-9 absolute — far below the float32 delta noise floor.
 //
-// The handoff DF fallback also avoids pixel coordinates: W_0 = orb[2..3]
-// (starting from c_ref instead of c_ref+offset loses ~eps absolute, which is
-// ~2^-48 of a df ulp at these scales) and Log c = orb[0..1] + dL (the series
-// dL carries the per-pixel offset information the df sum would drop).
+// The handoff fallback iterates the pixel's own orbit in fpx from its exact
+// c (see the fallback body): at deep eps a DF restart cannot carry the
+// per-pixel information — dL and the offset both fall below df ulps of the
+// reference quantities, collapsing handed-off pixels onto shared orbits.
 //
 // The CUDA all-zero-c shade-0 quirk cannot trigger here: it needs a pixel
 // coordinate of exactly zero, i.e. |offset| = |c_ref|, which the host's
@@ -1797,6 +1797,7 @@ kernel void fillColorPalettePerturbDeep(device int* color [[buffer(0)]],
                                         device const df* orb [[buffer(2)]],
                                         device const float* prref [[buffer(3)]],
                                         constant uint* center [[buffer(4)]],
+                                        device uint* hflag [[buffer(5)]],
                                         uint tid [[thread_position_in_grid]]) {
     uint T = tid + uint(p.tOffset);
     if (T >= uint(p.n)) return;
@@ -1882,24 +1883,67 @@ kernel void fillColorPalettePerturbDeep(device int* color [[buffer(0)]],
     }
     if (!handoff) {
         color[tid] = 255;    // completed: provably never escapes (see above)
+        hflag[tid] = 0;
         return;
     }
+    hflag[tid] = 1;          // fillColorPalettePerturbDeepFix handles it
+}
 
-    // Exact DF fallback from the reference state + series dL (see above).
-    df logRe = df_add(orb[0], dLre);
-    df logIm = df_add(orb[1], dLim);
-    df nextRe = cr, nextIm = ci;
-    bool toggleOverflow = false;
-    int iters = 0;
-    while (iters < p.maxIter && !toggleOverflow) {
-        df powerRe = df_sub(df_mul(nextRe, logRe), df_mul(nextIm, logIm));
-        df powerIm = df_add(df_mul(nextRe, logIm), df_mul(nextIm, logRe));
-        if (df_gt_c(powerRe, POW700)) toggleOverflow = true;
-        cis cs = df_cis(powerIm);
-        df e = df_exp(powerRe);
-        nextRe = df_mul(e, cs.c);
-        nextIm = df_mul(e, cs.s);
-        iters += 1;
+// Per-pixel exact fpx orbit fallback for the pixels fillColorPalettePerturbDeep
+// handed off. A DF-style restart from the reference state cannot work here:
+// at deep eps the per-pixel Log c correction dL (~eps/|c_ref|) is below the
+// df ulp of L_ref, and the pixel's own initial value c_ref+offset is not
+// df-representable — both per-pixel quantities vanish, so every handed-off
+// pixel would collapse onto a couple of shared orbits (visible banding).
+// Instead iterate the pixel's own orbit in 256-bit fixed point from its
+// exact c — the same loop as refOrbitDeep, per pixel:
+//   c   = c_ref + eps*(2x/W - 1, 1 - 2y/H)   (exact fpx arithmetic)
+//   L   = Log c = (0.5*log|c|^2, atan2(c))   (fpx_log / fpx_atan2)
+// The escape test is the exact fpx comparison against 700 — the same
+// semantics as the DF fallback and the mpmath ground truth. fpx_exp's 1e15
+// cap mirrors the df_exp cap the DF design already relies on.
+//
+// It lives in its own kernel because the Metal compiler service cannot
+// compile the fpx transcendentals + orbit loop inside the large parallel
+// perturbation kernel (the same class of limitation that split
+// refOrbitDeepLref from refOrbitDeep).
+kernel void fillColorPalettePerturbDeepFix(device int* color [[buffer(0)]],
+                                           constant Params& p [[buffer(1)]],
+                                           device const uint* hflag [[buffer(2)]],
+                                           constant uint* center [[buffer(3)]],
+                                           uint tid [[thread_position_in_grid]]) {
+    uint T = tid + uint(p.tOffset);
+    if (T >= uint(p.n)) return;
+    if (hflag[tid] == 0u) return;               // completed: color already 255
+    int x = int(T) % p.H;
+    int y = int(T) / p.H;
+
+    fpx epsFx;
+    for (int k = 0; k < 8; k++) epsFx.v[k] = center[16 + k];
+    fpx cre, cim;
+    for (int k = 0; k < 8; k++) {
+        cre.v[k] = center[k];
+        cim.v[k] = center[8 + k];
+    }
+    fpx Wf = fpx_from_int64(p.W);
+    fpx Hf = fpx_from_int64(p.H);
+    fpx fscRe = fpx_div(fpx_from_int64(2 * x - p.W), Wf);
+    fpx fscIm = fpx_div(fpx_from_int64(p.H - 2 * y), Hf);
+    fpx cRe = fpx_add(cre, fpx_mul(epsFx, fscRe));
+    fpx cIm = fpx_add(cim, fpx_mul(epsFx, fscIm));
+    fpx fm2 = fpx_add(fpx_mul(cRe, cRe), fpx_mul(cIm, cIm));
+    fpx logRe = fpx_mul(FPX_HALF, fpx_log(fm2));
+    fpx logIm = fpx_atan2(cIm, cRe);
+    fpx curRe = cRe, curIm = cIm;
+    int iters = p.maxIter;              // bounded: all passes run (shade 255)
+    for (int k = 0; k < p.maxIter; k++) {
+        fpx powerRe = fpx_sub(fpx_mul(curRe, logRe), fpx_mul(curIm, logIm));
+        fpx powerIm = fpx_add(fpx_mul(curRe, logIm), fpx_mul(curIm, logRe));
+        if (fpx_gt(powerRe, FPX_POW700)) { iters = k + 1; break; }
+        fpxcis cs = fpx_cis(powerIm);
+        fpx e = fpx_exp(powerRe);
+        curRe = fpx_mul(e, cs.c);
+        curIm = fpx_mul(e, cs.s);
     }
     int shade = (255 * iters) / p.maxIter;
     // color[] is chunk-local: index by tid, not by the absolute T.

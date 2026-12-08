@@ -168,7 +168,9 @@ final class Renderer {
     /// dispatch sizes sane). Returns one value per pixel index T.
     func render(params: Params, dfKernel: String, fKernel: String,
                 useFloat: Bool, chunkProgress: Bool,
-                extraBuffers: [(MTLBuffer, Int)] = []) throws -> [Int32] {
+                extraBuffers: [(MTLBuffer, Int)] = [],
+                postKernel: String? = nil,
+                postBuffers: [(MTLBuffer, Int)] = []) throws -> [Int32] {
         let n = Int(params.n)
         var results = [Int32](repeating: 0, count: n)
         var p = params
@@ -191,6 +193,14 @@ final class Renderer {
             try dispatch(kernel: kernelName,
                          buffers: [(outBuf, 0), (paramBuf, 1)] + extraBuffers,
                          gridThreads: count, threadgroup: tg)
+            // Optional follow-up kernel over the same chunk (e.g. the deep
+            // perturbation's exact fpx fix-up for handed-off pixels): same
+            // output buffer at index 0, its own operand buffers.
+            if let postKernel = postKernel {
+                try dispatch(kernel: postKernel,
+                             buffers: [(outBuf, 0), (paramBuf, 1)] + postBuffers,
+                             gridThreads: count, threadgroup: tg)
+            }
             let src = outBuf.contents().assumingMemoryBound(to: Int32.self)
             for i in 0..<count { results[t0 + i] = src[i] }
             t0 += count
@@ -500,10 +510,22 @@ func renderPerturbationDeep(renderer: Renderer, params: Params,
     p.centerRe = cReFx
     p.centerIm = cImFx
     p.epsRe = epsFx
+    // Per-pixel handoff flags: the perturbation kernel marks handed-off
+    // pixels; fillColorPalettePerturbDeepFix then iterates their exact fpx
+    // orbits (a DF-style restart loses the per-pixel dL/offset at deep eps).
+    let pixelCount = Int(params.n)
+    guard let hflagBuf = renderer.device.makeBuffer(
+            length: pixelCount * MemoryLayout<UInt32>.stride,
+            options: .storageModePrivate) else {
+        throw PTError("GPU buffer allocation failed (deep handoff flags)")
+    }
     return try renderer.render(params: p, dfKernel: "fillColorPalettePerturbDeep",
                                fKernel: "fillColorPaletteF", useFloat: false,
                                chunkProgress: Int(params.n) >= (2 << 20),
-                               extraBuffers: [(orbBuf, 2), (prrefBuf, 3), (centerBuf, 4)])
+                               extraBuffers: [(orbBuf, 2), (prrefBuf, 3),
+                                              (centerBuf, 4), (hflagBuf, 5)],
+                               postKernel: "fillColorPalettePerturbDeepFix",
+                               postBuffers: [(hflagBuf, 2), (centerBuf, 3)])
 }
 
 /// Heuristic: plain float32 is adequate when the pixel step is comfortably
